@@ -130,16 +130,89 @@ internal static class PdfTextExtractor
             ? Pig.PdfDocument.Open(fullPath)
             : Pig.PdfDocument.Open(fullPath, new Pig.ParsingOptions { Password = password });
 
+    private static (double Left, double Bottom, double Right, double Top) GetAxisAlignedBounds(Pig.Core.PdfRectangle rect)
+    {
+        var tl = rect.TopLeft;
+        var tr = rect.TopRight;
+        var bl = rect.BottomLeft;
+        var br = rect.BottomRight;
+
+        double left = Math.Min(Math.Min(tl.X, tr.X), Math.Min(bl.X, br.X));
+        double right = Math.Max(Math.Max(tl.X, tr.X), Math.Max(bl.X, br.X));
+        double bottom = Math.Min(Math.Min(tl.Y, tr.Y), Math.Min(bl.Y, br.Y));
+        double top = Math.Max(Math.Max(tl.Y, tr.Y), Math.Max(bl.Y, br.Y));
+        return (left, bottom, right, top);
+    }
+
+    private static (double Left, double Bottom, double Right, double Top) ComputeAlignedGlyphBounds(Pig.Content.Letter letter, double pageH)
+    {
+        var loose = GetAxisAlignedBounds(letter.GlyphRectangleLoose);
+        var tight = GetAxisAlignedBounds(letter.BoundingBox);
+
+        double looseW = loose.Right - loose.Left;
+        double looseH = loose.Top - loose.Bottom;
+        double tightW = tight.Right - tight.Left;
+        double tightH = tight.Top - tight.Bottom;
+
+        double refSize = Math.Max(tightH, Math.Abs(letter.PointSize));
+        bool useLoose = looseW > 0.05 &&
+                        looseH > 0.05 &&
+                        looseH <= pageH * 0.5 &&
+                        (refSize <= 0.05 || looseH <= refSize * 2.2);
+
+        double left = useLoose ? loose.Left : tight.Left;
+        double bottom = useLoose ? loose.Bottom : tight.Bottom;
+        double right = useLoose ? loose.Right : tight.Right;
+        double top = useLoose ? loose.Top : tight.Top;
+
+        var start = letter.StartBaseLine;
+        var end = letter.EndBaseLine;
+        double baseDx = end.X - start.X;
+        double baseDy = end.Y - start.Y;
+        bool isHorizontalLtr = baseDx > 0.05 && Math.Abs(baseDy) <= Math.Max(0.5, baseDx * 0.25);
+
+        if (isHorizontalLtr)
+        {
+            double baseY = (start.Y + end.Y) * 0.5;
+            double h = top - bottom;
+
+            // Fallback height when both glyph boxes collapse to near-zero
+            if (h < 0.5)
+            {
+                double estH = Math.Max(Math.Abs(letter.PointSize), baseDx);
+                if (estH > 0.5)
+                {
+                    bottom = baseY - estH * 0.18;
+                    top = baseY + estH * 0.82;
+                    h = top - bottom;
+                }
+            }
+
+            // Guard against inverted Y font/text transforms where the glyph box hangs below StartBaseLine
+            if (h > 0.5 && (baseY - bottom) > h * 0.72 && (top - baseY) < h * 0.28)
+            {
+                bottom = baseY - h * 0.18;
+                top = baseY + h * 0.82;
+            }
+
+            if (right - left < baseDx * 0.5)
+            {
+                left = Math.Min(left, start.X);
+                right = Math.Max(right, end.X);
+            }
+        }
+
+        return (left, bottom, right, top);
+    }
+
     private static PageTextIndex? ExtractPage(Pig.Content.Page page, CancellationToken token)
     {
         if (token.IsCancellationRequested) return null;
 
-        var crop = page.CropBox.Bounds;
-        double cropLeft = crop.Width > 0 ? crop.Left : 0;
-        double cropTop = crop.Height > 0 ? crop.Top : page.Height;
-        double cropW = crop.Width > 0 ? crop.Width : Math.Max(1.0, page.Width);
-        double cropH = crop.Height > 0 ? crop.Height : Math.Max(1.0, page.Height);
-        int pageRot = page.Rotation.Value;
+        // PdfPig's OperationContextHelper.GetInitialMatrix already translates letters by
+        // (-CropBox.Left, -CropBox.Bottom) and rotates by page.Rotation into [0..page.Width] x [0..page.Height].
+        double pageW = Math.Max(1.0, page.Width);
+        double pageH = Math.Max(1.0, page.Height);
 
         var letters = page.Letters;
         if (letters.Count == 0)
@@ -158,18 +231,15 @@ internal static class PdfTextExtractor
         {
             var letter = letters[i];
             if (string.IsNullOrEmpty(letter.Value)) continue;
-            var g = letter.GlyphRectangle;
 
-            float rx = (float)Math.Clamp((g.Left - cropLeft) / cropW, 0.0, 1.0);
-            float ry = (float)Math.Clamp((cropTop - g.Top) / cropH, 0.0, 1.0);
-            float rw = (float)Math.Clamp((g.Right - g.Left) / cropW, 0.002, 1.0 - rx);
-            float rh = (float)Math.Clamp((g.Top - g.Bottom) / cropH, 0.004, 1.0 - ry);
+            var (left, bottom, right, top) = ComputeAlignedGlyphBounds(letter, pageH);
 
-            var norm = pageRot != 0
-                ? PageTextIndex.RotateRectForward(new NormRectF(rx, ry, rw, rh), pageRot)
-                : new NormRectF(rx, ry, rw, rh);
+            float rx = (float)Math.Clamp(left / pageW, 0.0, 1.0);
+            float ry = (float)Math.Clamp((pageH - top) / pageH, 0.0, 1.0);
+            float rw = (float)Math.Clamp((right - left) / pageW, 0.002, 1.0 - rx);
+            float rh = (float)Math.Clamp((top - bottom) / pageH, 0.004, 1.0 - ry);
 
-            rawGlyphs.Add(new RawGlyph(letter.Value, norm.X, norm.Y, norm.W, norm.H));
+            rawGlyphs.Add(new RawGlyph(letter.Value, rx, ry, rw, rh));
         }
 
         if (rawGlyphs.Count == 0)
