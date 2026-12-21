@@ -4,7 +4,7 @@ namespace JustAPDFReader;
 
 internal static unsafe partial class NativeWinApi
 {
-    private const nint HkeyCurrentUser = unchecked((nint)0x80000001);
+    private const nint HkeyCurrentUser = unchecked((int)0x80000001);
     private const uint KeyRead = 0x20019;
     private const uint KeyWrite = 0x20006;
     private const uint RegSz = 1;
