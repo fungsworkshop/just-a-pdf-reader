@@ -1,0 +1,155 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      signing_policy:
+        description: "SignPath signing policy slug (use test-signing to test before release approval)"
+        required: false
+        default: "release-signing"
+        type: choice
+        options:
+          - release-signing
+          - test-signing
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    name: Build Windows x64
+    runs-on: windows-latest
+    outputs:
+      artifact_id: ${{ steps.upload-unsigned-artifact.outputs.artifact-id }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Publish Release (win-x64)
+        run: dotnet publish JustAPDFReader.csproj -c Release -r win-x64 -o dist
+
+      - name: Stage unsigned executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path unsigned | Out-Null
+          Copy-Item dist\just-a-pdf-reader.exe unsigned\just-a-pdf-reader.exe
+
+      - name: Upload unsigned artifact
+        id: upload-unsigned-artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: just-a-pdf-reader-unsigned
+          path: unsigned/just-a-pdf-reader.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    name: Sign with SignPath Foundation
+    needs: build
+    if: vars.SIGNPATH_ENABLED == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Submit signing request to SignPath
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'just-a-pdf-reader' }}
+          signing-policy-slug: ${{ inputs.signing_policy || vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIG_SLUG }}
+          github-artifact-id: ${{ needs.build.outputs.artifact_id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: signed
+
+      - name: Verify Authenticode signature
+        shell: pwsh
+        run: |
+          $exe = "signed\just-a-pdf-reader.exe"
+          if (-not (Test-Path $exe)) { throw "Signed executable not found at $exe" }
+          $sig = Get-AuthenticodeSignature -FilePath $exe
+          Write-Host "Status: $($sig.Status) ($($sig.StatusMessage))"
+          Write-Host "Signer: $($sig.SignerCertificate.Subject)"
+          Write-Host "Timestamper: $($sig.TimeStamperCertificate.Subject)"
+          if (-not $sig.SignerCertificate) { throw "Executable is not signed!" }
+          $policy = "${{ inputs.signing_policy || vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}"
+          if ($policy -ne "test-signing" -and $sig.Status -ne "Valid") {
+            throw "Expected Valid Authenticode signature for policy '$policy', got '$($sig.Status)'"
+          }
+
+      - name: Upload signed artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: just-a-pdf-reader-signed
+          path: signed/just-a-pdf-reader.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build, sign]
+    if: >-
+      always() &&
+      needs.build.result == 'success' &&
+      (needs.sign.result == 'success' || needs.sign.result == 'skipped') &&
+      startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Download release artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ needs.sign.result == 'success' && 'just-a-pdf-reader-signed' || 'just-a-pdf-reader-unsigned' }}
+          path: release
+
+      - name: Generate SHA-256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash release\just-a-pdf-reader.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  just-a-pdf-reader.exe" | Out-File -FilePath release\SHA256SUMS.txt -Encoding ascii -NoNewline
+          Get-Content release\SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          IS_SIGNED: ${{ needs.sign.result == 'success' }}
+        run: |
+          $signingNote = if ($env:IS_SIGNED -eq "true") {
+            "Signed with Authenticode. Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). See the [Code signing policy](https://github.com/$env:GH_REPO/blob/main/CODE_SIGNING_POLICY.md)."
+          } else {
+            "Unsigned release build. See the [Code signing policy](https://github.com/$env:GH_REPO/blob/main/CODE_SIGNING_POLICY.md)."
+          }
+
+          @"
+          ## Downloads
+          - ``just-a-pdf-reader.exe`` — Native Windows x64 executable (requires [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0))
+          - ``register_default_pdf.bat`` — Optional script to register Just a PDF Reader as your default PDF app
+          - ``SHA256SUMS.txt`` — SHA-256 checksum
+
+          ## Code signing policy
+          $signingNote
+          "@ | Out-File -FilePath release_notes.md -Encoding utf8
+
+          gh release create "$env:TAG" `
+            release\just-a-pdf-reader.exe `
+            register_default_pdf.bat `
+            release\SHA256SUMS.txt `
+            --repo "$env:GH_REPO" `
+            --title "Just a PDF Reader $env:TAG" `
+            --notes-file release_notes.md

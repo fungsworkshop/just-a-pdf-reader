@@ -1,0 +1,81 @@
+# Just a PDF Reader
+
+A fast-startup, lightweight native Windows PDF reader built with C# / .NET 8 WPF, `Windows.Data.Pdf`, and `PdfPig` — **~0.25s cold start**, full Chinese (CJK) rendering, text search & selection, page screenshots, and zero bloat.
+
+## Download
+
+- **[View Releases](https://github.com/fungsworkshop/just-a-pdf-reader/releases)** — download `just-a-pdf-reader.exe` (Windows 10/11 x64, requires [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0)) or build from source in one click with `build_exe.bat`.
+
+### Quick Start
+1. Launch `just-a-pdf-reader.exe` — no installer required.
+2. Open a PDF via **Open** (`Ctrl+O`), drag-and-drop any `.pdf` onto the window, or pass a file path on the command line.
+3. *(Optional)* Double-click `register_default_pdf.bat` next to `just-a-pdf-reader.exe` to register **Just a PDF Reader** in Windows Default Apps and set it as your default `.pdf` viewer.
+
+## Features
+
+### Why Just a PDF Reader?
+Built natively for Windows on WPF and Windows' built-in `Windows.Data.Pdf` DirectWrite engine — no Chromium/Electron runtime, no cloud accounts, no upsell popups, and no background updater services.
+
+- **Instant Startup & Smooth Multi-Threaded Rendering**
+  - Opens in **~0.25 seconds** with a 2–3 worker parallel page renderer, LRU bitmap cache, and adjacent-page prefetching.
+  - Native `Windows.Data.Pdf` DirectWrite rendering with full **Simplified & Traditional Chinese (CJK)** font support out of the box.
+
+- **Text Search, Selection & Highlighting**
+  - Background `PdfPig` text indexing powers fast top-bar **Find** (`Ctrl+F`) with live match counter and Previous/Next highlights.
+  - I-beam cursor text & table selection (double-click word, triple-click line, `Alt`+drag table column) with `Ctrl+C` copy.
+  - Right-click page menu: **Copy**, **Highlight Selection**, **Remove / Clear Highlights**, **Copy Whole Page Screenshot**, **Save Whole Page Screenshot (PNG)**, and **Save Whole File Screenshots** (exports every page as separate PNGs to a folder).
+
+- **Flexible Reading & Page Layouts**
+  - Four page layouts: **Continuous Scroll**, **Single Page**, **Two-Page Facing**, and **Book Cover Spread** (with mouse-wheel page turning in Single & Two-Page modes).
+  - **Zoom (`25%–400%`)**, preset menu, centered `Ctrl` + Mouse Wheel zoom, **Auto Fit Width (`Ctrl+0`)**, **Auto Fit Page (`Ctrl+9`)**, and **90° Rotation** (`R` / `Shift+R`).
+  - Collapsible left **Thumbnail Sidebar** (`Ctrl+B`) with lazy rendering, direct **Jump to Page** (`Ctrl+G`), and **Light / Dark Theme** toggle.
+  - Responsive toolbar that automatically wraps cleanly into two rows below `960px` width.
+
+- **Password-Protected PDFs & Native Printing**
+  - Themed password unlock dialog with reveal toggle and full text search/copy after unlock.
+  - Native Windows **Print Dialog** (`Ctrl+P`) supporting all pages, current page, or custom page ranges.
+  - Auto-saved preferences (zoom/fit mode, page layout, theme, sidebar state) stored in Windows Registry (`HKCU\Software\JustAPDFReader`), with zero network traffic.
+
+## Keyboard Shortcuts
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl+O` | Open PDF |
+| `Ctrl+F` | Focus Find bar (`Enter` / `Shift+Enter` for Next/Prev, `Esc` to clear) |
+| `Ctrl+P` | Print PDF |
+| `Ctrl+B` | Toggle Thumbnail Sidebar |
+| `Ctrl+G` | Jump to Page |
+| `Ctrl++` / `Ctrl+-` | Zoom In / Zoom Out (`Ctrl` + Mouse Wheel also zooms) |
+| `Ctrl+0` / `Ctrl+9` | Auto Fit Width / Auto Fit Page |
+| `R` / `Shift+R` | Rotate Clockwise / Counter-Clockwise 90° |
+| `Ctrl+C` | Copy selected text |
+| `PageUp` / `PageDown` | Previous / Next Page (`Left` / `Right` in non-continuous layouts) |
+| `Home` / `End` | Jump to First / Last Page |
+
+## Uninstallation
+Just a PDF Reader is a portable executable and does not install background services. To uninstall:
+1. Close the app and delete `just-a-pdf-reader.exe`.
+2. *(Optional)* Delete saved settings and file-association registry keys under `HKCU\Software\JustAPDFReader`, `HKCU\Software\Classes\JustAPDFReader.Document`, and `HKCU\Software\Classes\Applications\just-a-pdf-reader.exe`.
+
+## Building from Source (For Developers)
+
+### On Windows 10 / 11 (One-Click)
+```bat
+build_exe.bat
+```
+If the .NET 8 SDK is not installed, `build_exe.bat` automatically installs `Microsoft.DotNet.SDK.8` via `winget`, restores `PdfPig`, and publishes `dist\just-a-pdf-reader.exe`.
+
+### Using the .NET CLI
+```powershell
+# Framework-dependent single-file build (fast, compact; requires .NET 8 Desktop Runtime)
+dotnet publish JustAPDFReader.csproj -c Release -r win-x64 -o dist
+
+# Optional self-contained portable build (works on PCs without .NET 8 installed)
+dotnet publish JustAPDFReader.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o dist-portable
+```
+
+## Code Signing Policy
+See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) for release signing and privacy details.
+
+## License
+Licensed under the [MIT License](LICENSE).

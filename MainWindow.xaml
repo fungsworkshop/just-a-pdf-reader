@@ -1,0 +1,476 @@
+<Window x:Class="JustAPDFReader.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Just a PDF Reader"
+        Width="1360"
+        Height="860"
+        MinWidth="560"
+        MinHeight="600"
+        WindowState="Maximized"
+        AllowDrop="True"
+        DragOver="Window_DragOver"
+        Drop="Window_Drop"
+        PreviewKeyDown="Window_PreviewKeyDown"
+        SizeChanged="Window_SizeChanged"
+        FontFamily="Segoe UI, Microsoft YaHei UI"
+        Background="{DynamicResource CanvasBg}"
+        Foreground="{DynamicResource TextPrimary}">
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+
+        <!-- Top Modern Toolbar (1 row >= 960px, 2 rows < 960px) -->
+        <Border Grid.Row="0"
+                Background="{DynamicResource SurfaceBg}"
+                BorderBrush="{DynamicResource BorderBrushColor}"
+                BorderThickness="0,0,0,1">
+            <Grid x:Name="ToolbarGrid" Margin="10,0">
+                <Grid.RowDefinitions>
+                    <RowDefinition x:Name="ToolbarRow1" Height="48"/>
+                    <RowDefinition x:Name="ToolbarRow2" Height="0"/>
+                </Grid.RowDefinitions>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition x:Name="ToolbarColLeft" Width="*"/>
+                    <ColumnDefinition x:Name="ToolbarColCenter" Width="Auto"/>
+                    <ColumnDefinition x:Name="ToolbarColRight" Width="*"/>
+                </Grid.ColumnDefinitions>
+
+                <Border x:Name="ToolbarRowDivider"
+                        Grid.Row="1"
+                        Grid.ColumnSpan="3"
+                        Height="1"
+                        VerticalAlignment="Top"
+                        Margin="-10,0"
+                        Background="{DynamicResource BorderBrushColor}"
+                        Visibility="Collapsed"/>
+
+                <!-- Zone 1: Sidebar Toggle, Brand, Open & Filename -->
+                <Grid x:Name="ToolbarZoneLeft" Grid.Row="0" Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="BtnSidebar" Style="{StaticResource ToolbarIconBtn}" ToolTip="Toggle Thumbnails (Ctrl+B)" Click="BtnSidebar_Click">
+                            <Viewbox Width="16" Height="16">
+                                <Canvas Width="24" Height="24">
+                                    <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="2" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Data="M5,3 H19 A2,2 0 0 1 21,5 V19 A2,2 0 0 1 19,21 H5 A2,2 0 0 1 3,19 V5 A2,2 0 0 1 5,3 Z M9,3 V21"/>
+                                </Canvas>
+                            </Viewbox>
+                        </Button>
+
+                        <Viewbox Width="22" Height="22" Margin="6,0,0,0" VerticalAlignment="Center">
+                            <Canvas Width="64" Height="64">
+                                <Rectangle Canvas.Left="4" Canvas.Top="4" Width="56" Height="56" RadiusX="13" RadiusY="13">
+                                    <Rectangle.Fill>
+                                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                                            <GradientStop Color="#3B82F6" Offset="0"/>
+                                            <GradientStop Color="#2563EB" Offset="0.55"/>
+                                            <GradientStop Color="#1D4ED8" Offset="1"/>
+                                        </LinearGradientBrush>
+                                    </Rectangle.Fill>
+                                </Rectangle>
+                                <Path Fill="#FFFFFF" Data="M19,13 H37 L47,23 V49 A3,3 0 0 1 44,52 H19 A3,3 0 0 1 16,49 V16 A3,3 0 0 1 19,13 Z"/>
+                                <Path Fill="#BFDBFE" Data="M37,13 L47,23 H39.5 A2.5,2.5 0 0 1 37,20.5 Z"/>
+                                <Rectangle Canvas.Left="21" Canvas.Top="25" Width="13" Height="6.2" RadiusX="2.2" RadiusY="2.2" Fill="#EF4444"/>
+                                <Rectangle Canvas.Left="21" Canvas.Top="35.5" Width="21" Height="3.2" RadiusX="1.6" RadiusY="1.6" Fill="#94A3B8"/>
+                                <Rectangle Canvas.Left="21" Canvas.Top="42" Width="15" Height="3.2" RadiusX="1.6" RadiusY="1.6" Fill="#94A3B8"/>
+                            </Canvas>
+                        </Viewbox>
+
+                        <TextBlock x:Name="BrandTitleText"
+                                   Text="Just a PDF Reader"
+                                   FontSize="13.5"
+                                   FontWeight="Bold"
+                                   Foreground="{DynamicResource TextPrimary}"
+                                   VerticalAlignment="Center"
+                                   Margin="8,0,4,0"/>
+
+                        <Border Width="1" Height="16" Background="{DynamicResource BorderBrushColor}" Margin="6,0"/>
+
+                        <Button x:Name="BtnOpen" Style="{StaticResource ToolbarTextBtn}" ToolTip="Open PDF (Ctrl+O)" Click="BtnOpen_Click">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Viewbox Width="15" Height="15" Margin="0,0,5,0">
+                                    <Canvas Width="24" Height="24">
+                                        <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="2" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Data="M3,7 V19 A1,1 0 0 0 4,20 H20 A1,1 0 0 0 21,19 L22,11 H6 L3,19 M3,7 A1,1 0 0 1 4,6 H9 L11,9 H19 A1,1 0 0 1 20,10 V11"/>
+                                    </Canvas>
+                                </Viewbox>
+                                <TextBlock Text="Open" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+
+                    <Grid Grid.Column="1" VerticalAlignment="Center" Margin="6,0,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+
+                        <Viewbox x:Name="LockedBadge"
+                                 Grid.Column="0"
+                                 Width="13"
+                                 Height="13"
+                                 Margin="0,0,5,0"
+                                 VerticalAlignment="Center"
+                                 Visibility="Collapsed"
+                                 ToolTip="Password-protected PDF">
+                            <Canvas Width="24" Height="24">
+                                <Path Stroke="{DynamicResource AccentBrush}"
+                                      StrokeThickness="2.2"
+                                      StrokeStartLineCap="Round"
+                                      StrokeEndLineCap="Round"
+                                      StrokeLineJoin="Round"
+                                      Data="M7,11 V7 A5,5 0 0 1 17,7 V11 M5,11 H19 A2,2 0 0 1 21,13 V19 A2,2 0 0 1 19,21 H5 A2,2 0 0 1 3,19 V13 A2,2 0 0 1 5,11 Z"/>
+                            </Canvas>
+                        </Viewbox>
+
+                        <TextBlock x:Name="FileNameText"
+                                   Grid.Column="1"
+                                   Text=""
+                                   FontSize="12"
+                                   Foreground="{DynamicResource TextMuted}"
+                                   VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis"/>
+                    </Grid>
+                </Grid>
+
+                <!-- Zone 2: Page Jump, Zoom, Auto-Fit, Rotate & Layout (Horizontally Centered) -->
+                <StackPanel x:Name="ToolbarZoneCenter" Grid.Row="0" Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+                    <Button x:Name="BtnPrev" Style="{StaticResource ToolbarIconBtn}" ToolTip="Previous Page (PageUp)" Click="BtnPrev_Click">
+                        <Viewbox Width="16" Height="16">
+                            <Canvas Width="24" Height="24">
+                                <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="2" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Data="M15,6 L9,12 L15,18"/>
+                            </Canvas>
+                        </Viewbox>
+                    </Button>
+
+                    <Border Background="{DynamicResource InputBg}"
+                            BorderBrush="{DynamicResource BorderBrushColor}"
+                            BorderThickness="1"
+                            CornerRadius="5"
+                            Height="28"
+                            Width="44"
+                            Margin="2,0">
+                        <TextBox x:Name="PageInput"
+                                 Text="0"
+                                 FontFamily="Consolas"
+                                 FontSize="12"
+                                 FontWeight="SemiBold"
+                                 Foreground="{DynamicResource TextPrimary}"
+                                 Background="Transparent"
+                                 BorderThickness="0"
+                                 HorizontalContentAlignment="Center"
+                                 VerticalContentAlignment="Center"
+                                 KeyDown="PageInput_KeyDown"
+                                 LostFocus="PageInput_LostFocus"/>
+                    </Border>
+
+                    <TextBlock x:Name="TotalPagesText"
+                               Text="/ 0"
+                               FontFamily="Consolas"
+                               FontSize="12"
+                               Foreground="{DynamicResource TextMuted}"
+                               VerticalAlignment="Center"
+                               Margin="3,0,3,0"/>
+
+                    <Button x:Name="BtnNext" Style="{StaticResource ToolbarIconBtn}" ToolTip="Next Page (PageDown)" Click="BtnNext_Click">
+                        <Viewbox Width="16" Height="16">
+                            <Canvas Width="24" Height="24">
+                                <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="2" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Data="M9,6 L15,12 L9,18"/>
+                            </Canvas>
+                        </Viewbox>
+                    </Button>
+
+                    <Border Width="1" Height="16" Background="{DynamicResource BorderBrushColor}" Margin="6,0"/>
+
+                    <Button x:Name="BtnZoomOut" Style="{StaticResource ToolbarIconBtn}" ToolTip="Zoom Out (Ctrl+-)" Click="BtnZoomOut_Click">
+                        <Viewbox Width="16" Height="16">
+                            <Canvas Width="24" Height="24">
+                                <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="2" StrokeStartLineCap="Round" Data="M18,11 A7,7 0 1 1 4,11 A7,7 0 1 1 18,11 M21,21 L16.2,16.2 M8,11 H14"/>
+                            </Canvas>
+                        </Viewbox>
+                    </Button>
+
+                    <Button x:Name="BtnZoomMenu" Style="{StaticResource ToolbarTextBtn}" MinWidth="62" ToolTip="Zoom Presets" Click="BtnZoomMenu_Click">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock x:Name="ZoomPercentText" Text="100%" FontFamily="Consolas" FontSize="12" VerticalAlignment="Center"/>
+                            <TextBlock Text="&#x25BE;" FontSize="10" Margin="4,0,0,0" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </Button>
+
+                    <Button x:Name="BtnZoomIn" Style="{StaticResource ToolbarIconBtn}" ToolTip="Zoom In (Ctrl++)" Click="BtnZoomIn_Click">
+                        <Viewbox Width="16" Height="16">
+                            <Canvas Width="24" Height="24">
+                                <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="2" StrokeStartLineCap="Round" Data="M18,11 A7,7 0 1 1 4,11 A7,7 0 1 1 18,11 M21,21 L16.2,16.2 M8,11 H14 M11,8 V14"/>
+                            </Canvas>
+                        </Viewbox>
+                    </Button>
+
+                    <Button x:Name="BtnFitWidth" Style="{StaticResource ToolbarIconBtn}" ToolTip="Auto Fit Width (Ctrl+0)" Click="BtnFitWidth_Click">
+                        <Viewbox Width="16" Height="16">
+                            <Canvas Width="24" Height="24">
+                                <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="2" StrokeStartLineCap="Round" StrokeLineJoin="Round" Data="M4,12 H20 M8,8 L4,12 L8,16 M16,8 L20,12 L16,16"/>
+                            </Canvas>
+                        </Viewbox>
+                    </Button>
+
+                    <Button x:Name="BtnFitPage" Style="{StaticResource ToolbarIconBtn}" ToolTip="Auto Fit Page (Ctrl+9)" Click="BtnFitPage_Click">
+                        <Viewbox Width="15" Height="15">
+                            <Canvas Width="24" Height="24">
+                                <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="2" StrokeStartLineCap="Round" StrokeLineJoin="Round" Data="M4,9 V4 H9 M15,4 H20 V9 M20,15 V20 H15 M9,20 H4 V15"/>
+                            </Canvas>
+                        </Viewbox>
+                    </Button>
+
+                    <Border Width="1" Height="16" Background="{DynamicResource BorderBrushColor}" Margin="6,0"/>
+
+                    <Button x:Name="BtnRotateCCW" Style="{StaticResource ToolbarIconBtn}" ToolTip="Rotate Counter-Clockwise 90 deg (Shift+R)" Click="BtnRotateCCW_Click">
+                        <Viewbox Width="16" Height="16">
+                            <Canvas Width="24" Height="24">
+                                <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="2" StrokeStartLineCap="Round" StrokeLineJoin="Round" Data="M3,12 A9,9 0 1 0 6,5.3 L3,8 M3,3 V8 H8"/>
+                            </Canvas>
+                        </Viewbox>
+                    </Button>
+
+                    <Button x:Name="BtnRotateCW" Style="{StaticResource ToolbarIconBtn}" ToolTip="Rotate Clockwise 90 deg (R)" Click="BtnRotateCW_Click">
+                        <Viewbox Width="16" Height="16">
+                            <Canvas Width="24" Height="24">
+                                <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="2" StrokeStartLineCap="Round" StrokeLineJoin="Round" Data="M21,12 A9,9 0 1 1 18,5.3 L21,8 M21,3 V8 H16"/>
+                            </Canvas>
+                        </Viewbox>
+                    </Button>
+
+                    <Button x:Name="BtnLayoutMenu" Style="{StaticResource ToolbarTextBtn}" ToolTip="Change Page Layout" Click="BtnLayoutMenu_Click" Margin="2,0,0,0">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Viewbox Width="15" Height="15" Margin="0,0,5,0">
+                                <Canvas Width="24" Height="24">
+                                    <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="2" StrokeLineJoin="Round" Data="M4,4 H20 V10 H4 Z M4,14 H20 V20 H4 Z"/>
+                                </Canvas>
+                            </Viewbox>
+                            <TextBlock x:Name="LayoutLabelText" Text="Layout" VerticalAlignment="Center"/>
+                            <TextBlock Text="&#x25BE;" FontSize="10" Margin="4,0,0,0" Foreground="{DynamicResource TextMuted}" VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </Button>
+                </StackPanel>
+
+                <!-- Zone 3: Top Find Text Box, Print & Theme Toggle -->
+                <StackPanel x:Name="ToolbarZoneRight" Grid.Row="0" Grid.Column="2" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="10,0,0,0">
+                    <Border Background="{DynamicResource InputBg}"
+                            BorderBrush="{DynamicResource BorderBrushColor}"
+                            BorderThickness="1"
+                            CornerRadius="6"
+                            Height="30"
+                            Padding="6,0,4,0"
+                            Margin="0,0,6,0">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Viewbox Width="13" Height="13" Margin="0,0,4,0">
+                                <Canvas Width="24" Height="24">
+                                    <Path Stroke="{DynamicResource TextMuted}" StrokeThickness="2.2" StrokeStartLineCap="Round" Data="M19,11 A8,8 0 1 1 3,11 A8,8 0 1 1 19,11 M21,21 L16.7,16.7"/>
+                                </Canvas>
+                            </Viewbox>
+
+                            <Grid x:Name="SearchBoxHost" Width="118" VerticalAlignment="Center">
+                                <TextBlock x:Name="SearchPlaceholder"
+                                           Text="Find..."
+                                           FontSize="12"
+                                           Foreground="{DynamicResource TextMuted}"
+                                           VerticalAlignment="Center"
+                                           IsHitTestVisible="False"
+                                           Margin="2,0,0,0"/>
+                                <TextBox x:Name="SearchInput"
+                                         FontSize="12"
+                                         Foreground="{DynamicResource TextPrimary}"
+                                         CaretBrush="{DynamicResource TextPrimary}"
+                                         Background="Transparent"
+                                         BorderThickness="0"
+                                         VerticalContentAlignment="Center"
+                                         TextChanged="SearchInput_TextChanged"
+                                         KeyDown="SearchInput_KeyDown"/>
+                            </Grid>
+
+                            <StackPanel x:Name="SearchNavPanel" Orientation="Horizontal" VerticalAlignment="Center" Visibility="Collapsed">
+                                <Border Width="1" Height="14" Background="{DynamicResource BorderBrushColor}" Margin="4,0,4,0"/>
+                                <TextBlock x:Name="SearchCountText"
+                                           Text="0/0"
+                                           FontFamily="Consolas"
+                                           FontSize="11"
+                                           Foreground="{DynamicResource TextMuted}"
+                                           VerticalAlignment="Center"
+                                           Margin="2,0,4,0"/>
+                                <Button x:Name="BtnFindPrev" Style="{StaticResource MiniIconBtn}" ToolTip="Previous Match (Shift+Enter)" Click="BtnFindPrev_Click">
+                                    <Viewbox Width="12" Height="12">
+                                        <Canvas Width="24" Height="24">
+                                            <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="2.2" StrokeStartLineCap="Round" StrokeLineJoin="Round" Data="M6,15 L12,9 L18,15"/>
+                                        </Canvas>
+                                    </Viewbox>
+                                </Button>
+                                <Button x:Name="BtnFindNext" Style="{StaticResource MiniIconBtn}" ToolTip="Next Match (Enter)" Click="BtnFindNext_Click">
+                                    <Viewbox Width="12" Height="12">
+                                        <Canvas Width="24" Height="24">
+                                            <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="2.2" StrokeStartLineCap="Round" StrokeLineJoin="Round" Data="M6,9 L12,15 L18,9"/>
+                                        </Canvas>
+                                    </Viewbox>
+                                </Button>
+                                <Button x:Name="BtnFindClear" Style="{StaticResource MiniIconBtn}" ToolTip="Clear Find (Esc)" Click="BtnFindClear_Click">
+                                    <Viewbox Width="11" Height="11">
+                                        <Canvas Width="24" Height="24">
+                                            <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="2.4" StrokeStartLineCap="Round" Data="M6,6 L18,18 M18,6 L6,18"/>
+                                        </Canvas>
+                                    </Viewbox>
+                                </Button>
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <Button x:Name="BtnPrint" Style="{StaticResource ToolbarIconBtn}" ToolTip="Print PDF (Ctrl+P)" Click="BtnPrint_Click">
+                        <Viewbox Width="16" Height="16">
+                            <Canvas Width="24" Height="24">
+                                <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="2" StrokeStartLineCap="Round" StrokeLineJoin="Round" Data="M6,9 V3 H18 V9 M5,17 H4 A1,1 0 0 1 3,16 V11 A2,2 0 0 1 5,9 H19 A2,2 0 0 1 21,11 V16 A1,1 0 0 1 20,17 H19 M6,14 H18 V21 H6 Z"/>
+                            </Canvas>
+                        </Viewbox>
+                    </Button>
+
+                    <Button x:Name="BtnTheme" Style="{StaticResource ToolbarIconBtn}" ToolTip="Switch Light / Dark Theme" Click="BtnTheme_Click" Margin="2,0,0,0">
+                        <Viewbox Width="16" Height="16">
+                            <Canvas Width="24" Height="24">
+                                <Path x:Name="ThemeIconPath" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="2" StrokeStartLineCap="Round" StrokeLineJoin="Round" Data="M21,12.8 A9,9 0 1 1 11.2,3 A7,7 0 0 0 21,12.8 Z"/>
+                            </Canvas>
+                        </Viewbox>
+                    </Button>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- Main Split Workspace -->
+        <Grid Grid.Row="1">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition x:Name="SidebarColumn" Width="228"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+
+            <!-- Collapsible Left Thumbnail Sidebar -->
+            <Border x:Name="SidebarPanel"
+                    Grid.Column="0"
+                    Background="{DynamicResource SurfaceBg}"
+                    BorderBrush="{DynamicResource BorderBrushColor}"
+                    BorderThickness="0,0,1,0">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="40"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+
+                    <Border Grid.Row="0" BorderBrush="{DynamicResource BorderBrushColor}" BorderThickness="0,0,0,1" Padding="14,0,8,0">
+                        <Grid>
+                            <TextBlock x:Name="ThumbHeaderText"
+                                       Text="Thumbnails"
+                                       FontSize="12"
+                                       FontWeight="SemiBold"
+                                       Foreground="{DynamicResource TextPrimary}"
+                                       VerticalAlignment="Center"/>
+                            <Button Style="{StaticResource ToolbarIconBtn}" Width="28" Height="28" HorizontalAlignment="Right" ToolTip="Collapse Panel (Ctrl+B)" Click="BtnSidebar_Click">
+                                <Viewbox Width="15" Height="15">
+                                    <Canvas Width="24" Height="24">
+                                        <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="2" StrokeStartLineCap="Round" StrokeLineJoin="Round" Data="M5,3 H19 A2,2 0 0 1 21,5 V19 A2,2 0 0 1 19,21 H5 A2,2 0 0 1 3,19 V5 A2,2 0 0 1 5,3 Z M9,3 V21 M16,9 L13,12 L16,15"/>
+                                    </Canvas>
+                                </Viewbox>
+                            </Button>
+                        </Grid>
+                    </Border>
+
+                    <ScrollViewer x:Name="ThumbScroll"
+                                  Grid.Row="1"
+                                  VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Disabled"
+                                  ScrollChanged="ThumbScroll_ScrollChanged">
+                        <StackPanel x:Name="ThumbContainer" Margin="10,12,10,16"/>
+                    </ScrollViewer>
+                </Grid>
+            </Border>
+
+            <!-- Main PDF Canvas Viewport -->
+            <Grid Grid.Column="1" Background="{DynamicResource CanvasBg}">
+                <ScrollViewer x:Name="ViewportScroll"
+                              VerticalScrollBarVisibility="Auto"
+                              HorizontalScrollBarVisibility="Auto"
+                              HorizontalContentAlignment="Center"
+                              PreviewMouseWheel="ViewportScroll_PreviewMouseWheel"
+                              ScrollChanged="ViewportScroll_ScrollChanged"
+                              SizeChanged="ViewportScroll_SizeChanged">
+                    <StackPanel x:Name="PagesContainer"
+                                HorizontalAlignment="Center"
+                                Margin="28,24,28,36"/>
+                </ScrollViewer>
+
+                <!-- Clean Welcome Empty State -->
+                <Border x:Name="WelcomeCard"
+                        MaxWidth="440"
+                        Margin="20"
+                        VerticalAlignment="Center"
+                        HorizontalAlignment="Center"
+                        Background="{DynamicResource CardBg}"
+                        BorderBrush="{DynamicResource BorderBrushColor}"
+                        BorderThickness="1"
+                        CornerRadius="12"
+                        Padding="32,30">
+                    <StackPanel HorizontalAlignment="Center">
+                        <Viewbox Width="52" Height="52" Margin="0,0,0,14" HorizontalAlignment="Center">
+                            <Canvas Width="64" Height="64">
+                                <Rectangle Canvas.Left="4" Canvas.Top="4" Width="56" Height="56" RadiusX="13" RadiusY="13">
+                                    <Rectangle.Fill>
+                                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                                            <GradientStop Color="#3B82F6" Offset="0"/>
+                                            <GradientStop Color="#2563EB" Offset="0.55"/>
+                                            <GradientStop Color="#1D4ED8" Offset="1"/>
+                                        </LinearGradientBrush>
+                                    </Rectangle.Fill>
+                                </Rectangle>
+                                <Path Fill="#FFFFFF" Data="M19,13 H37 L47,23 V49 A3,3 0 0 1 44,52 H19 A3,3 0 0 1 16,49 V16 A3,3 0 0 1 19,13 Z"/>
+                                <Path Fill="#BFDBFE" Data="M37,13 L47,23 H39.5 A2.5,2.5 0 0 1 37,20.5 Z"/>
+                                <Rectangle Canvas.Left="21" Canvas.Top="25" Width="13" Height="6.2" RadiusX="2.2" RadiusY="2.2" Fill="#EF4444"/>
+                                <Rectangle Canvas.Left="21" Canvas.Top="35.5" Width="21" Height="3.2" RadiusX="1.6" RadiusY="1.6" Fill="#94A3B8"/>
+                                <Rectangle Canvas.Left="21" Canvas.Top="42" Width="15" Height="3.2" RadiusX="1.6" RadiusY="1.6" Fill="#94A3B8"/>
+                            </Canvas>
+                        </Viewbox>
+                        <TextBlock Text="Just a PDF Reader"
+                                   FontSize="18"
+                                   FontWeight="Bold"
+                                   Foreground="{DynamicResource TextPrimary}"
+                                   HorizontalAlignment="Center"/>
+                        <TextBlock Text="Open a PDF file or drag and drop any document here.&#x0a;Full Simplified &amp; Traditional Chinese (CJK) rendering built in."
+                                   FontSize="12.5"
+                                   Foreground="{DynamicResource TextMuted}"
+                                   TextAlignment="Center"
+                                   TextWrapping="Wrap"
+                                   Margin="0,10,0,20"/>
+                        <Button Content="Open PDF File"
+                                Style="{StaticResource PrimaryBtn}"
+                                HorizontalAlignment="Center"
+                                Click="BtnOpen_Click"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Subtle transient toast for Copy & Screenshot actions -->
+                <Border x:Name="ToastBanner"
+                        Visibility="Collapsed"
+                        HorizontalAlignment="Right"
+                        VerticalAlignment="Bottom"
+                        Margin="0,0,20,18"
+                        Background="#E60F172A"
+                        CornerRadius="6"
+                        Padding="12,7"
+                        IsHitTestVisible="False">
+                    <TextBlock x:Name="ToastText"
+                               Text=""
+                               FontSize="12"
+                               FontWeight="Medium"
+                               Foreground="White"/>
+                </Border>
+            </Grid>
+        </Grid>
+    </Grid>
+</Window>
