@@ -4,7 +4,7 @@ A fast-startup, lightweight native Windows PDF reader built with C# / .NET 8 WPF
 
 ## Download
 
-- **[View Releases](https://github.com/fungsworkshop/just-a-pdf-reader/releases)** — download `just-a-pdf-reader.exe` (Windows 10/11 x64, requires [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0)) or build from source in one click with `build_exe.bat`.
+- **[Download `just-a-pdf-reader.exe` — Latest Release (Windows 10/11 x64)](https://github.com/fungsworkshop/just-a-pdf-reader/releases/latest/download/just-a-pdf-reader.exe)** — native single-file executable, requires [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0) ([view all releases](https://github.com/fungsworkshop/just-a-pdf-reader/releases)).
 
 ### Quick Start
 1. Launch `just-a-pdf-reader.exe` — no installer required.
