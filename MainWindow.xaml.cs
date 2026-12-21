@@ -1,23 +1,18 @@
 using System.Globalization;
 using System.IO;
 using System.Text;
-using System.Threading.Channels;
 using System.Windows;
-using Microsoft.Win32;
 using System.Windows.Controls;
-using System.Windows.Documents;
 using System.Windows.Input;
-using System.Windows.Markup;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Windows.Storage;
 using Windows.Storage.Streams;
 using IoPath = System.IO.Path;
-using Pig = UglyToad.PdfPig;
 using WinBitmapEncoder = Windows.Graphics.Imaging.BitmapEncoder;
 using WinPdf = Windows.Data.Pdf;
-using WpfRectShape = System.Windows.Shapes.Rectangle;
 
 namespace JustAPDFReader;
 
@@ -36,16 +31,9 @@ public enum FitMode
     Custom,
 }
 
-public enum HighlightColorKind
-{
-    Yellow,
-    Green,
-    Blue,
-    Pink,
-}
-
 public partial class MainWindow : Window
 {
+    private const string AppTitle = "Just a PDF Reader";
     private const double MinZoom = 0.25;
     private const double MaxZoom = 4.0;
     private const string PreferencesRegistryPath = @"Software\JustAPDFReader";
@@ -53,61 +41,154 @@ public partial class MainWindow : Window
     private const double CompactBrandBreakpoint = 620.0;
     private const int HrErrorWrongPassword = unchecked((int)0x8007052B);   // ERROR_WRONG_PASSWORD (1323)
     private const int HrErrorInvalidPassword = unchecked((int)0x80070056); // ERROR_INVALID_PASSWORD (86)
+
+    // Bounded page render cache (both entry count and byte budget)
+    private const int MaxCachedPages = 12;
+    private const long MaxCachedPageBytes = 64L * 1024 * 1024;
+    private const double MaxViewportRenderDimension = 3072.0;
+    private const double OffscreenPageEvictMargin = 1600.0;
+    private const double OffscreenThumbEvictMargin = 1200.0;
+    private static readonly int MaxRenderWorkers = Math.Clamp(Environment.ProcessorCount / 2, 1, 2);
+
     private static readonly double[] ZoomPresets = [0.25, 0.50, 0.75, 1.00, 1.25, 1.50, 2.00, 3.00, 4.00];
+    private static readonly (PageLayoutMode Mode, string Label)[] LayoutMenuOptions =
+    [
+        (PageLayoutMode.Continuous, "Continuous Scroll"),
+        (PageLayoutMode.Single, "Single Page"),
+        (PageLayoutMode.Facing, "Two-Page Facing"),
+        (PageLayoutMode.Book, "Book Cover Spread"),
+    ];
+
+    // Pre-frozen immutable resources (zero per-frame / per-page allocations)
+    private static readonly FontFamily ConsolasFont = new("Consolas");
+    private static readonly Thickness BorderThickness1 = new(1);
+    private static readonly Thickness BorderThickness2 = new(2);
+    private static readonly Thickness PageFrameMargin = new(10, 0, 10, 0);
+    private static readonly Thickness ContinuousRowMargin = new(0, 0, 0, 20);
+    private static readonly Thickness ZeroThickness = new(0);
+    private static readonly Thickness ThumbCardPadding = new(10, 10, 10, 8);
+    private static readonly Thickness ThumbCardMargin = new(0, 0, 0, 6);
+    private static readonly Thickness ThumbLabelMargin = new(0, 6, 0, 0);
+    private static readonly CornerRadius ThumbCardCornerRadius = new(8);
+    private static readonly GridLength SidebarOpenWidth = new(228);
+    private static readonly GridLength ZeroGridLength = new(0);
+    private static readonly GridLength StarGridLength = new(1, GridUnitType.Star);
+
+    private static readonly RotateTransform Rotate90 = CreateFrozenRotate(90);
+    private static readonly RotateTransform Rotate180 = CreateFrozenRotate(180);
+    private static readonly RotateTransform Rotate270 = CreateFrozenRotate(270);
+
+    private static readonly Geometry SunIconGeometry = CreateFrozenGeometry(
+        "M12,3 V5 M12,19 V21 M3,12 H5 M19,12 H21 M5.6,5.6 L7,7 M17,17 L18.4,18.4 M5.6,18.4 L7,17 M17,7 L18.4,5.6 M16,12 A4,4 0 1 1 8,12 A4,4 0 1 1 16,12");
+    private static readonly Geometry MoonIconGeometry = CreateFrozenGeometry(
+        "M21,12.8 A9,9 0 1 1 11.2,3 A7,7 0 0 0 21,12.8 Z");
+
+    private sealed class ThemePalette
+    {
+        public required SolidColorBrush CanvasBg { get; init; }
+        public required SolidColorBrush SurfaceBg { get; init; }
+        public required SolidColorBrush CardBg { get; init; }
+        public required SolidColorBrush InputBg { get; init; }
+        public required SolidColorBrush BorderBrushColor { get; init; }
+        public required SolidColorBrush PageBorderColor { get; init; }
+        public required SolidColorBrush TextPrimary { get; init; }
+        public required SolidColorBrush TextMuted { get; init; }
+        public required SolidColorBrush HoverBg { get; init; }
+        public required SolidColorBrush ActiveBg { get; init; }
+        public required SolidColorBrush ActiveFg { get; init; }
+    }
+
+    private static readonly ThemePalette LightPalette = new()
+    {
+        CanvasBg = CreateFrozenBrush(234, 238, 242),
+        SurfaceBg = CreateFrozenBrush(248, 250, 252),
+        CardBg = CreateFrozenBrush(255, 255, 255),
+        InputBg = CreateFrozenBrush(255, 255, 255),
+        BorderBrushColor = CreateFrozenBrush(226, 232, 240),
+        PageBorderColor = CreateFrozenBrush(203, 213, 225),
+        TextPrimary = CreateFrozenBrush(15, 23, 42),
+        TextMuted = CreateFrozenBrush(100, 116, 139),
+        HoverBg = CreateFrozenBrush(226, 232, 240),
+        ActiveBg = CreateFrozenBrush(219, 234, 254),
+        ActiveFg = CreateFrozenBrush(29, 78, 216),
+    };
+
+    private static readonly ThemePalette DarkPalette = new()
+    {
+        CanvasBg = CreateFrozenBrush(20, 23, 28),
+        SurfaceBg = CreateFrozenBrush(27, 31, 38),
+        CardBg = CreateFrozenBrush(27, 31, 38),
+        InputBg = CreateFrozenBrush(20, 23, 28),
+        BorderBrushColor = CreateFrozenBrush(42, 49, 61),
+        PageBorderColor = CreateFrozenBrush(51, 65, 85),
+        TextPrimary = CreateFrozenBrush(241, 245, 249),
+        TextMuted = CreateFrozenBrush(148, 163, 184),
+        HoverBg = CreateFrozenBrush(38, 45, 56),
+        ActiveBg = CreateFrozenBrush(30, 58, 95),
+        ActiveFg = CreateFrozenBrush(147, 197, 253),
+    };
+
+    private nint _hwnd;
+    private double _cachedDpiScale = 1.0;
 
     private WinPdf.PdfDocument? _pdfDoc;
     private string _currentFilePath = string.Empty;
+    private string? _currentPassword;
     private string _fileName = string.Empty;
     private int _pageCount;
     private int _currentPage = 1;
+    private int _lastHighlightedPage = -1;
     private double _zoom = 1.0;
     private FitMode _fitMode = FitMode.FitWidth;
     private int _rotation; // 0, 90, 180, 270
     private PageLayoutMode _layoutMode = PageLayoutMode.Continuous;
     private bool _sidebarOpen = true;
+    private bool _thumbnailsBuilt;
     private bool _darkMode;
     private bool _isTwoRowToolbar;
     private bool _isCompactBrand;
     private double _basePageWidth = 595.28;
     private double _basePageHeight = 841.89;
 
-    // Text index, search, selection & highlights
+    // Lazy on-demand text index, search, selection & highlights
     private readonly Dictionary<int, PageTextIndex> _textIndex = new();
+    private readonly HashSet<int> _indexingPages = new();
+    private bool _fullTextIndexed;
+    private bool _fullTextIndexingInProgress;
     private CancellationTokenSource? _textIndexCts;
     private readonly List<SearchMatch> _searchMatches = new();
     private int _activeMatchIndex = -1;
 
-    private readonly HighlightColorKind _highlightColor = HighlightColorKind.Yellow;
+    private int _nextHighlightId;
     private readonly List<PageHighlight> _highlights = new();
 
     private int _selectedPage;
     private string _selectedText = string.Empty;
-    private readonly List<NormRect> _selectedRects = new();
+    private readonly List<NormRectF> _selectedRects = new();
 
     private bool _isDragging;
     private bool _isBoxSelecting;
     private int _dragPageNumber;
     private int _selAnchorGlyph = -1;
+    private int _lastDragFocusGlyph = -1;
     private Point _dragStart;
     private Point _dragCurrent;
 
-    private const int MaxCachedPages = 16;
-    private const double MaxViewportRenderDimension = 3072.0;
-    private static readonly int RenderWorkerCount = Math.Clamp(Environment.ProcessorCount / 2, 2, 3);
-
     private readonly Dictionary<int, PageSlot> _pageSlots = new();
+    private readonly List<PageSlot> _orderedSlots = new();
     private readonly Dictionary<int, ThumbSlot> _thumbSlots = new();
     private readonly Dictionary<int, Size> _pageSizes = new();
-    private readonly Dictionary<RenderCacheKey, LinkedListNode<(RenderCacheKey Key, BitmapSource Bitmap)>> _pageCacheMap = new();
-    private readonly LinkedList<(RenderCacheKey Key, BitmapSource Bitmap)> _pageCacheLru = new();
+    private readonly Dictionary<RenderCacheKey, LinkedListNode<CacheEntry>> _pageCacheMap = new();
+    private readonly LinkedList<CacheEntry> _pageCacheLru = new();
     private readonly object _pageCacheLock = new();
+    private long _cachedPageBytes;
 
     private PdfRenderPool? _renderPool;
     private CancellationTokenSource? _renderCts;
     private CancellationTokenSource? _thumbRenderCts;
     private int _viewportRenderPending;
     private bool _programmaticScroll;
-    private long _lastWheelTurnMs;
+    private ulong _lastWheelTurnMs;
 
     private readonly DispatcherTimer _viewportRenderTimer;
     private readonly DispatcherTimer _thumbRenderTimer;
@@ -116,79 +197,95 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _toastTimer;
 
     private readonly record struct RenderCacheKey(int PageNumber, int PixelWidth, int PixelHeight, int Rotation);
+    private readonly record struct CacheEntry(RenderCacheKey Key, BitmapSource Bitmap, long ByteSize);
 
-    private sealed class PdfRenderPool
+    /// <summary>
+    /// Lightweight worker pool using a SemaphoreSlim + Stack instead of System.Threading.Channels.
+    /// </summary>
+    private sealed class PdfRenderPool : IDisposable
     {
-        private readonly Channel<WinPdf.PdfDocument> _workers = Channel.CreateUnbounded<WinPdf.PdfDocument>();
+        private readonly object _sync = new();
+        private readonly Stack<WinPdf.PdfDocument> _available;
+        private readonly SemaphoreSlim _sem;
         private readonly CancellationTokenSource _expansionCts = new();
-
-        public int MaxWorkers { get; }
+        private bool _disposed;
 
         public PdfRenderPool(WinPdf.PdfDocument primaryDoc, StorageFile file, string? password, int workerCount)
         {
-            MaxWorkers = Math.Max(1, workerCount);
-            _workers.Writer.TryWrite(primaryDoc);
+            int maxWorkers = Math.Max(1, workerCount);
+            _available = new Stack<WinPdf.PdfDocument>(maxWorkers);
+            _available.Push(primaryDoc);
+            _sem = new SemaphoreSlim(1, maxWorkers);
 
-            if (MaxWorkers > 1)
+            if (maxWorkers > 1)
             {
                 CancellationToken ct = _expansionCts.Token;
                 _ = Task.Run(async () =>
                 {
-                    for (int i = 1; i < MaxWorkers; i++)
+                    NativeWinApi.SetCurrentThreadBelowNormal(true);
+                    try
                     {
-                        if (ct.IsCancellationRequested) return;
-                        try
+                        for (int i = 1; i < maxWorkers; i++)
                         {
+                            if (ct.IsCancellationRequested) return;
                             WinPdf.PdfDocument extraDoc = string.IsNullOrEmpty(password)
                                 ? await WinPdf.PdfDocument.LoadFromFileAsync(file).AsTask(ct).ConfigureAwait(false)
                                 : await WinPdf.PdfDocument.LoadFromFileAsync(file, password).AsTask(ct).ConfigureAwait(false);
 
                             if (ct.IsCancellationRequested) return;
-                            _workers.Writer.TryWrite(extraDoc);
+                            lock (_sync)
+                            {
+                                if (_disposed) return;
+                                _available.Push(extraDoc);
+                                _sem.Release();
+                            }
                         }
-                        catch
-                        {
-                            // Keep running with already-opened workers
-                            return;
-                        }
+                    }
+                    catch
+                    {
+                        // Continue with already-opened workers
+                    }
+                    finally
+                    {
+                        NativeWinApi.SetCurrentThreadBelowNormal(false);
                     }
                 }, ct);
             }
         }
 
-        public ValueTask<WinPdf.PdfDocument> RentAsync(CancellationToken token)
-            => _workers.Reader.ReadAsync(token);
+        public async ValueTask<WinPdf.PdfDocument> RentAsync(CancellationToken token)
+        {
+            await _sem.WaitAsync(token).ConfigureAwait(false);
+            lock (_sync)
+            {
+                if (_disposed || _available.Count == 0)
+                    throw new ObjectDisposedException(nameof(PdfRenderPool));
+                return _available.Pop();
+            }
+        }
 
         public void Return(WinPdf.PdfDocument doc)
-            => _workers.Writer.TryWrite(doc);
+        {
+            lock (_sync)
+            {
+                if (_disposed) return;
+                _available.Push(doc);
+                _sem.Release();
+            }
+        }
 
-        public void CancelExpansion()
-            => _expansionCts.Cancel();
-    }
-
-    private readonly record struct NormRect(double X, double Y, double W, double H);
-
-    private readonly record struct GlyphBox(string Text, NormRect Rect, int LineIndex);
-
-    private sealed class PageTextIndex
-    {
-        public required List<GlyphBox> Glyphs { get; init; }
-        public required string FullText { get; init; }
-        public required List<int> CharToGlyph { get; init; }
-    }
-
-    private sealed class PageHighlight
-    {
-        public required string Id { get; init; }
-        public required int PageNumber { get; init; }
-        public required HighlightColorKind Color { get; init; }
-        public required List<NormRect> Rects { get; init; }
-    }
-
-    private sealed class SearchMatch
-    {
-        public required int PageNumber { get; init; }
-        public required List<NormRect> Rects { get; init; }
+        public void Dispose()
+        {
+            lock (_sync)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                _available.Clear();
+            }
+            _expansionCts.Cancel();
+            _expansionCts.Dispose();
+            _sem.Dispose();
+        }
     }
 
     private sealed class PageSlot
@@ -196,13 +293,14 @@ public partial class MainWindow : Window
         public required int PageNumber { get; init; }
         public required Border Frame { get; init; }
         public required Image Image { get; init; }
-        public required Canvas OverlayCanvas { get; init; }
+        public required PageOverlayVisual Overlay { get; init; }
         public required TextBlock Placeholder { get; init; }
-        public required StackPanel RowPanel { get; init; }
         public double LogicalWidth { get; init; }
         public double LogicalHeight { get; init; }
+        public double TopY { get; init; }
         public string? RenderedKey { get; set; }
         public string? RenderingKey { get; set; }
+        public bool LastHoverOverText { get; set; }
     }
 
     private sealed class ThumbSlot
@@ -219,7 +317,6 @@ public partial class MainWindow : Window
     public MainWindow(string? initialFile = null)
     {
         InitializeComponent();
-        Icon = CreateAppIcon();
 
         _viewportRenderTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(25) };
         _viewportRenderTimer.Tick += (_, _) =>
@@ -264,10 +361,50 @@ public partial class MainWindow : Window
             ToastBanner.Visibility = Visibility.Collapsed;
         };
 
+        SourceInitialized += (_, _) =>
+        {
+            _hwnd = new WindowInteropHelper(this).Handle;
+            _cachedDpiScale = NativeWinApi.GetWindowDpiScale(_hwnd);
+            NativeWinApi.SetWindowDarkTitleBar(_hwnd, _darkMode);
+        };
+
+        DpiChanged += (_, e) =>
+        {
+            _cachedDpiScale = Math.Clamp(e.NewDpi.DpiScaleX, 1.0, 2.0);
+        };
+
+        StateChanged += (_, _) =>
+        {
+            if (WindowState == WindowState.Minimized)
+            {
+                NativeWinApi.SetEcoQos(true);
+                ClearPageCache();
+                NativeWinApi.TrimWorkingSet();
+            }
+            else
+            {
+                NativeWinApi.SetEcoQos(false);
+            }
+        };
+
         LoadPreferences();
         SyncToolbarState();
 
-        Closing += (_, _) => SavePreferences();
+        Closing += (_, _) =>
+        {
+            SavePreferences();
+            _viewportRenderTimer.Stop();
+            _thumbRenderTimer.Stop();
+            _resizeTimer.Stop();
+            _searchTimer.Stop();
+            _toastTimer.Stop();
+            CancelAndDispose(ref _renderCts);
+            CancelAndDispose(ref _thumbRenderCts);
+            CancelAndDispose(ref _textIndexCts);
+            _renderPool?.Dispose();
+            _renderPool = null;
+            ClearPageCache();
+        };
 
         Loaded += async (_, _) =>
         {
@@ -279,62 +416,101 @@ public partial class MainWindow : Window
         };
     }
 
+    private static SolidColorBrush CreateFrozenBrush(byte r, byte g, byte b)
+    {
+        var brush = new SolidColorBrush(Color.FromRgb(r, g, b));
+        brush.Freeze();
+        return brush;
+    }
+
+    private static RotateTransform CreateFrozenRotate(double angle)
+    {
+        var rt = new RotateTransform(angle);
+        rt.Freeze();
+        return rt;
+    }
+
+    private static Geometry CreateFrozenGeometry(string pathData)
+    {
+        Geometry g = Geometry.Parse(pathData);
+        g.Freeze();
+        return g;
+    }
+
+    private static void CancelAndDispose(ref CancellationTokenSource? cts)
+    {
+        if (cts == null) return;
+        try { cts.Cancel(); } catch { }
+        cts.Dispose();
+        cts = null;
+    }
+
+    private static CancellationTokenSource ReplaceCts(ref CancellationTokenSource? cts)
+    {
+        CancelAndDispose(ref cts);
+        cts = new CancellationTokenSource();
+        return cts;
+    }
+
     private void LoadPreferences()
     {
+        if (!NativeWinApi.TryOpenHkcuRead(PreferencesRegistryPath, out nint hKey))
+            return;
+
         try
         {
-            using RegistryKey? key = Registry.CurrentUser.OpenSubKey(PreferencesRegistryPath);
-            if (key == null) return;
-
-            if (key.GetValue("FitMode") is string fitStr && Enum.TryParse(fitStr, ignoreCase: true, out FitMode savedFit))
+            if (NativeWinApi.TryReadRegString(hKey, "FitMode", out string fitStr) &&
+                Enum.TryParse(fitStr, ignoreCase: true, out FitMode savedFit))
             {
                 _fitMode = savedFit;
             }
 
-            if (key.GetValue("Zoom") is string zoomStr &&
+            if (NativeWinApi.TryReadRegString(hKey, "Zoom", out string zoomStr) &&
                 double.TryParse(zoomStr, NumberStyles.Float, CultureInfo.InvariantCulture, out double savedZoom))
             {
                 _zoom = Math.Clamp(savedZoom, MinZoom, MaxZoom);
             }
 
-            if (key.GetValue("LayoutMode") is string layoutStr &&
+            if (NativeWinApi.TryReadRegString(hKey, "LayoutMode", out string layoutStr) &&
                 Enum.TryParse(layoutStr, ignoreCase: true, out PageLayoutMode savedLayout))
             {
                 _layoutMode = savedLayout;
             }
 
-            if (key.GetValue("SidebarOpen") is int sidebarInt)
+            if (NativeWinApi.TryReadRegDword(hKey, "SidebarOpen", out int sidebarInt))
             {
                 _sidebarOpen = sidebarInt != 0;
                 SidebarPanel.Visibility = _sidebarOpen ? Visibility.Visible : Visibility.Collapsed;
-                SidebarColumn.Width = _sidebarOpen ? new GridLength(228) : new GridLength(0);
+                SidebarColumn.Width = _sidebarOpen ? SidebarOpenWidth : ZeroGridLength;
             }
 
-            if (key.GetValue("DarkMode") is int darkInt && darkInt != 0)
+            if (NativeWinApi.TryReadRegDword(hKey, "DarkMode", out int darkInt) && darkInt != 0)
             {
                 ApplyTheme(true);
             }
         }
-        catch
+        finally
         {
-            // Ignore registry read failures and keep defaults
+            NativeWinApi.CloseRegKey(hKey);
         }
     }
 
     private void SavePreferences()
     {
+        if (!NativeWinApi.TryCreateHkcuWrite(PreferencesRegistryPath, out nint hKey))
+            return;
+
         try
         {
-            using RegistryKey key = Registry.CurrentUser.CreateSubKey(PreferencesRegistryPath);
-            key.SetValue("FitMode", _fitMode.ToString(), RegistryValueKind.String);
-            key.SetValue("Zoom", _zoom.ToString("F3", CultureInfo.InvariantCulture), RegistryValueKind.String);
-            key.SetValue("LayoutMode", _layoutMode.ToString(), RegistryValueKind.String);
-            key.SetValue("SidebarOpen", _sidebarOpen ? 1 : 0, RegistryValueKind.DWord);
-            key.SetValue("DarkMode", _darkMode ? 1 : 0, RegistryValueKind.DWord);
+            NativeWinApi.WriteRegString(hKey, "FitMode", _fitMode.ToString());
+            NativeWinApi.WriteRegString(hKey, "Zoom", _zoom.ToString("F3", CultureInfo.InvariantCulture));
+            NativeWinApi.WriteRegString(hKey, "LayoutMode", _layoutMode.ToString());
+            NativeWinApi.WriteRegDword(hKey, "SidebarOpen", _sidebarOpen ? 1 : 0);
+            NativeWinApi.WriteRegDword(hKey, "DarkMode", _darkMode ? 1 : 0);
         }
-        catch
+        finally
         {
-            // Ignore registry write failures
+            NativeWinApi.CloseRegKey(hKey);
         }
     }
 
@@ -346,81 +522,19 @@ public partial class MainWindow : Window
         _toastTimer.Start();
     }
 
-    private static BitmapSource CreateAppIcon()
-    {
-        var visual = new DrawingVisual();
-        using (DrawingContext dc = visual.RenderOpen())
-        {
-            var bgGrad = new LinearGradientBrush(
-                Color.FromRgb(59, 130, 246),
-                Color.FromRgb(29, 78, 216),
-                new Point(0, 0),
-                new Point(1, 1));
-            dc.DrawRoundedRectangle(bgGrad, null, new Rect(4, 4, 56, 56), 13, 13);
+    private void ShowError(string message)
+        => NativeWinApi.ShowMessageBox(_hwnd, message, AppTitle, NativeWinApi.MbOk | NativeWinApi.MbIconError);
 
-            var sheet = Geometry.Parse("M19,13 H37 L47,23 V49 A3,3 0 0 1 44,52 H19 A3,3 0 0 1 16,49 V16 A3,3 0 0 1 19,13 Z");
-            dc.DrawGeometry(Brushes.White, null, sheet);
-
-            var fold = Geometry.Parse("M37,13 L47,23 H39.5 A2.5,2.5 0 0 1 37,20.5 Z");
-            dc.DrawGeometry(new SolidColorBrush(Color.FromRgb(191, 219, 254)), null, fold);
-
-            dc.DrawRoundedRectangle(new SolidColorBrush(Color.FromRgb(239, 68, 68)), null, new Rect(21, 25, 13, 6.2), 2.2, 2.2);
-            var lineBrush = new SolidColorBrush(Color.FromRgb(148, 163, 184));
-            dc.DrawRoundedRectangle(lineBrush, null, new Rect(21, 35.5, 21, 3.2), 1.6, 1.6);
-            dc.DrawRoundedRectangle(lineBrush, null, new Rect(21, 42, 15, 3.2), 1.6, 1.6);
-        }
-        var rtb = new RenderTargetBitmap(64, 64, 96, 96, PixelFormats.Pbgra32);
-        rtb.Render(visual);
-        rtb.Freeze();
-        return rtb;
-    }
-
-    private static NormRect RotateRectForward(NormRect r, int rotationDeg)
-    {
-        int rot = ((rotationDeg % 360) + 360) % 360;
-        double x1 = r.X;
-        double y1 = r.Y;
-        double x2 = r.X + r.W;
-        double y2 = r.Y + r.H;
-
-        return rot switch
-        {
-            90 => new NormRect(1.0 - y2, x1, y2 - y1, x2 - x1),
-            180 => new NormRect(1.0 - x2, 1.0 - y2, x2 - x1, y2 - y1),
-            270 => new NormRect(y1, 1.0 - x2, y2 - y1, x2 - x1),
-            _ => r,
-        };
-    }
-
-    private static NormRect RotateRectInverse(NormRect r, int rotationDeg)
-    {
-        int inv = (360 - (((rotationDeg % 360) + 360) % 360)) % 360;
-        return RotateRectForward(r, inv);
-    }
-
-    private static Color GetHighlightFillColor(HighlightColorKind kind) => kind switch
-    {
-        HighlightColorKind.Green => Color.FromArgb(92, 74, 222, 128),
-        HighlightColorKind.Blue => Color.FromArgb(88, 96, 165, 250),
-        HighlightColorKind.Pink => Color.FromArgb(88, 244, 114, 182),
-        _ => Color.FromArgb(98, 250, 204, 21),
-    };
-
-    private static Color GetHighlightSwatchColor(HighlightColorKind kind) => kind switch
-    {
-        HighlightColorKind.Green => Color.FromRgb(74, 222, 128),
-        HighlightColorKind.Blue => Color.FromRgb(96, 165, 250),
-        HighlightColorKind.Pink => Color.FromRgb(244, 114, 182),
-        _ => Color.FromRgb(250, 204, 21),
-    };
+    private void ShowWarning(string message)
+        => NativeWinApi.ShowMessageBox(_hwnd, message, AppTitle, NativeWinApi.MbOk | NativeWinApi.MbIconWarning);
 
     private static bool IsPasswordError(Exception ex)
     {
-        var queue = new Queue<Exception>();
-        queue.Enqueue(ex);
-        while (queue.Count > 0)
+        var stack = new Stack<Exception>(4);
+        stack.Push(ex);
+        while (stack.Count > 0)
         {
-            var cur = queue.Dequeue();
+            Exception cur = stack.Pop();
             if (cur.HResult == HrErrorWrongPassword || cur.HResult == HrErrorInvalidPassword)
                 return true;
 
@@ -430,32 +544,16 @@ public partial class MainWindow : Window
 
             if (cur is AggregateException agg)
             {
-                foreach (var inner in agg.InnerExceptions)
-                    queue.Enqueue(inner);
+                var inners = agg.InnerExceptions;
+                for (int i = 0; i < inners.Count; i++)
+                    stack.Push(inners[i]);
             }
             else if (cur.InnerException != null)
             {
-                queue.Enqueue(cur.InnerException);
+                stack.Push(cur.InnerException);
             }
         }
         return false;
-    }
-
-    private static bool IsPdfEncryptedFallback(string fullPath)
-    {
-        try
-        {
-            using var pigDoc = Pig.PdfDocument.Open(fullPath);
-            return pigDoc.IsEncrypted;
-        }
-        catch (Pig.Exceptions.PdfDocumentEncryptedException)
-        {
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
     }
 
     private async Task OpenPdfAsync(string path)
@@ -473,10 +571,11 @@ public partial class MainWindow : Window
             {
                 doc = await WinPdf.PdfDocument.LoadFromFileAsync(storageFile);
             }
-            catch (Exception loadEx) when (IsPasswordError(loadEx) || IsPdfEncryptedFallback(fullPath))
+            catch (Exception loadEx) when (IsPasswordError(loadEx) || PdfEncryptionProbe.IsEncrypted(fullPath))
             {
                 var dlg = new PasswordDialog(
                     fileName,
+                    _darkMode,
                     async pwd =>
                     {
                         try
@@ -494,7 +593,6 @@ public partial class MainWindow : Window
                         }
                     });
 
-                dlg.Icon = Icon;
                 if (IsLoaded)
                 {
                     dlg.Owner = this;
@@ -509,7 +607,7 @@ public partial class MainWindow : Window
                 {
                     if (dlg.FatalError != null)
                     {
-                        MessageBox.Show(this, $"Could not open PDF:\n{dlg.FatalError.Message}", "Just a PDF Reader", MessageBoxButton.OK, MessageBoxImage.Error);
+                        ShowError($"Could not open PDF:\n{dlg.FatalError.Message}");
                     }
                     return;
                 }
@@ -519,22 +617,29 @@ public partial class MainWindow : Window
                 if (doc == null) return;
             }
 
-            _renderCts?.Cancel();
-            _thumbRenderCts?.Cancel();
-            _textIndexCts?.Cancel();
-            _renderPool?.CancelExpansion();
+            bool replacingExisting = _pdfDoc != null;
+            CancelAndDispose(ref _renderCts);
+            CancelAndDispose(ref _thumbRenderCts);
+            CancelAndDispose(ref _textIndexCts);
+            _renderPool?.Dispose();
 
             _pdfDoc = doc;
-            _renderPool = new PdfRenderPool(doc, storageFile, usedPassword, RenderWorkerCount);
-            _currentFilePath = fullPath;
-            _fileName = fileName;
             _pageCount = (int)doc.PageCount;
+            int workers = _pageCount <= 1 ? 1 : MaxRenderWorkers;
+            _renderPool = new PdfRenderPool(doc, storageFile, usedPassword, workers);
+            _currentFilePath = fullPath;
+            _currentPassword = usedPassword;
+            _fileName = fileName;
             _currentPage = 1;
+            _lastHighlightedPage = -1;
             _rotation = 0;
 
             _pageSizes.Clear();
             ClearPageCache();
             _textIndex.Clear();
+            _indexingPages.Clear();
+            _fullTextIndexed = false;
+            _fullTextIndexingInProgress = false;
             _highlights.Clear();
             _searchMatches.Clear();
             _activeMatchIndex = -1;
@@ -550,7 +655,7 @@ public partial class MainWindow : Window
             }
 
             bool isProtected = doc.IsPasswordProtected || !string.IsNullOrEmpty(usedPassword);
-            Title = $"{_fileName} - Just a PDF Reader";
+            Title = $"{_fileName} - {AppTitle}";
             FileNameText.Text = _fileName;
             FileNameText.ToolTip = fullPath;
             LockedBadge.Visibility = isProtected ? Visibility.Visible : Visibility.Collapsed;
@@ -560,6 +665,7 @@ public partial class MainWindow : Window
             {
                 _zoom = ComputeAutoZoom();
             }
+
             RebuildThumbnails();
             RebuildViewportPages(1);
             SyncToolbarState();
@@ -569,145 +675,80 @@ public partial class MainWindow : Window
                 ShowToast("Unlocked password-protected PDF");
             }
 
-            StartBackgroundTextIndexing(fullPath, usedPassword);
+            if (replacingExisting)
+            {
+                NativeWinApi.TrimWorkingSet();
+            }
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, $"Could not open PDF:\n{ex.Message}", "Just a PDF Reader", MessageBoxButton.OK, MessageBoxImage.Error);
+            ShowError($"Could not open PDF:\n{ex.Message}");
         }
     }
 
-    private void StartBackgroundTextIndexing(string fullPath, string? password = null)
+    // ---- Lazy On-Demand Text Indexing (PdfPig loaded only when needed) ----
+
+    private void RequestPageTextIndex(int pageNumber)
     {
-        _textIndexCts?.Cancel();
-        var cts = new CancellationTokenSource();
-        _textIndexCts = cts;
-        var token = cts.Token;
+        if (string.IsNullOrEmpty(_currentFilePath) || pageNumber < 1 || pageNumber > _pageCount)
+            return;
+        if (_textIndex.ContainsKey(pageNumber) || _indexingPages.Contains(pageNumber))
+            return;
 
-        _ = Task.Run(() =>
-        {
-            var built = new Dictionary<int, PageTextIndex>();
-            try
+        _indexingPages.Add(pageNumber);
+        _textIndexCts ??= new CancellationTokenSource();
+        CancellationToken token = _textIndexCts.Token;
+        string path = _currentFilePath;
+        string? password = _currentPassword;
+
+        _ = Task.Run(() => PdfTextExtractor.ExtractSinglePage(path, password, pageNumber, token), token)
+            .ContinueWith(t =>
             {
-                using var pigDoc = string.IsNullOrEmpty(password)
-                    ? Pig.PdfDocument.Open(fullPath)
-                    : Pig.PdfDocument.Open(fullPath, new Pig.ParsingOptions { Password = password });
-                int total = pigDoc.NumberOfPages;
-                for (int pageNum = 1; pageNum <= total; pageNum++)
+                Dispatcher.BeginInvoke(() =>
                 {
-                    if (token.IsCancellationRequested) return;
-                    var page = pigDoc.GetPage(pageNum);
-                    var crop = page.CropBox.Bounds;
-                    double cropLeft = crop.Width > 0 ? crop.Left : 0;
-                    double cropTop = crop.Height > 0 ? crop.Top : page.Height;
-                    double cropW = crop.Width > 0 ? crop.Width : Math.Max(1.0, page.Width);
-                    double cropH = crop.Height > 0 ? crop.Height : Math.Max(1.0, page.Height);
-                    int pageRot = page.Rotation.Value;
-
-                    var rawGlyphs = new List<(string Text, NormRect Rect)>();
-                    foreach (var letter in page.Letters)
+                    _indexingPages.Remove(pageNumber);
+                    if (token.IsCancellationRequested || t.IsFaulted || t.IsCanceled) return;
+                    if (t.Result != null)
                     {
-                        if (string.IsNullOrEmpty(letter.Value)) continue;
-                        var g = letter.GlyphRectangle;
-
-                        double rx = Math.Clamp((g.Left - cropLeft) / cropW, 0.0, 1.0);
-                        double ry = Math.Clamp((cropTop - g.Top) / cropH, 0.0, 1.0);
-                        double rw = Math.Clamp((g.Right - g.Left) / cropW, 0.002, 1.0 - rx);
-                        double rh = Math.Clamp((g.Top - g.Bottom) / cropH, 0.004, 1.0 - ry);
-
-                        var norm = pageRot != 0 ? RotateRectForward(new NormRect(rx, ry, rw, rh), pageRot) : new NormRect(rx, ry, rw, rh);
-                        rawGlyphs.Add((letter.Value, norm));
+                        _textIndex[pageNumber] = t.Result;
                     }
+                });
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+    }
 
-                    // Sort glyphs into clean visual reading lines (top-to-bottom, left-to-right)
-                    var visualLines = new List<List<(string Text, NormRect Rect)>>();
-                    foreach (var item in rawGlyphs.OrderBy(x => x.Rect.Y).ThenBy(x => x.Rect.X))
-                    {
-                        double midY = item.Rect.Y + item.Rect.H * 0.5;
-                        List<(string Text, NormRect Rect)>? matchedLine = null;
-                        foreach (var line in visualLines)
-                        {
-                            double lineMid = line[0].Rect.Y + line[0].Rect.H * 0.5;
-                            double tol = Math.Max(line[0].Rect.H, item.Rect.H) * 0.55;
-                            if (Math.Abs(midY - lineMid) <= tol)
-                            {
-                                matchedLine = line;
-                                break;
-                            }
-                        }
-                        if (matchedLine == null)
-                        {
-                            matchedLine = new List<(string Text, NormRect Rect)>();
-                            visualLines.Add(matchedLine);
-                        }
-                        matchedLine.Add(item);
-                    }
+    private void RequestFullTextIndexForSearch()
+    {
+        if (_fullTextIndexed || _fullTextIndexingInProgress || string.IsNullOrEmpty(_currentFilePath))
+            return;
 
-                    visualLines.Sort((a, b) => a.Min(x => x.Rect.Y).CompareTo(b.Min(x => x.Rect.Y)));
+        _fullTextIndexingInProgress = true;
+        _textIndexCts ??= new CancellationTokenSource();
+        CancellationToken token = _textIndexCts.Token;
+        string path = _currentFilePath;
+        string? password = _currentPassword;
+        var alreadyIndexed = new HashSet<int>(_textIndex.Keys);
 
-                    var glyphs = new List<GlyphBox>(rawGlyphs.Count);
-                    var sb = new StringBuilder();
-                    var charToGlyph = new List<int>();
-
-                    for (int lineIdx = 0; lineIdx < visualLines.Count; lineIdx++)
-                    {
-                        var line = visualLines[lineIdx].OrderBy(x => x.Rect.X).ToList();
-                        if (lineIdx > 0)
-                        {
-                            sb.Append('\n');
-                            charToGlyph.Add(-1);
-                        }
-
-                        for (int i = 0; i < line.Count; i++)
-                        {
-                            var curr = line[i];
-                            if (i > 0)
-                            {
-                                var pr = line[i - 1].Rect;
-                                double gap = curr.Rect.X - (pr.X + pr.W);
-                                if (gap > Math.Max(pr.H, curr.Rect.H) * 0.25 && !char.IsWhiteSpace(curr.Text[0]))
-                                {
-                                    sb.Append(' ');
-                                    charToGlyph.Add(-1);
-                                }
-                            }
-
-                            int gIdx = glyphs.Count;
-                            glyphs.Add(new GlyphBox(curr.Text, curr.Rect, lineIdx));
-                            foreach (char ch in curr.Text)
-                            {
-                                sb.Append(ch);
-                                charToGlyph.Add(gIdx);
-                            }
-                        }
-                    }
-
-                    built[pageNum] = new PageTextIndex
-                    {
-                        Glyphs = glyphs,
-                        FullText = sb.ToString(),
-                        CharToGlyph = charToGlyph,
-                    };
-                }
-            }
-            catch
+        _ = Task.Run(() => PdfTextExtractor.ExtractMissingPages(path, password, alreadyIndexed, token), token)
+            .ContinueWith(t =>
             {
-                // Encrypted or image-only PDF: rendering and box-highlighting still work normally
-            }
-
-            if (token.IsCancellationRequested) return;
-            Dispatcher.BeginInvoke(() =>
-            {
-                if (token.IsCancellationRequested) return;
-                _textIndex.Clear();
-                foreach (var kv in built) _textIndex[kv.Key] = kv.Value;
-
-                if (!string.IsNullOrWhiteSpace(SearchInput.Text))
+                Dispatcher.BeginInvoke(() =>
                 {
-                    ExecuteSearch(jumpToFirst: true);
-                }
-            });
-        }, token);
+                    _fullTextIndexingInProgress = false;
+                    if (token.IsCancellationRequested || t.IsFaulted || t.IsCanceled) return;
+
+                    foreach (var kv in t.Result)
+                    {
+                        _textIndex[kv.Key] = kv.Value;
+                    }
+                    _fullTextIndexed = true;
+
+                    if (!string.IsNullOrWhiteSpace(SearchInput.Text))
+                    {
+                        ExecuteSearch(jumpToFirst: true);
+                    }
+                    NativeWinApi.TrimWorkingSet();
+                });
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
     private Size GetPageSize(int pageNumber)
@@ -730,6 +771,7 @@ public partial class MainWindow : Window
         {
             _pageCacheMap.Clear();
             _pageCacheLru.Clear();
+            _cachedPageBytes = 0;
         }
     }
 
@@ -748,32 +790,33 @@ public partial class MainWindow : Window
 
     private void StoreCachedPage(RenderCacheKey key, BitmapSource bitmap)
     {
+        long byteSize = (long)bitmap.PixelWidth * bitmap.PixelHeight * 4L;
         lock (_pageCacheLock)
         {
             if (_pageCacheMap.TryGetValue(key, out var existing))
             {
+                _cachedPageBytes -= existing.Value.ByteSize;
                 _pageCacheLru.Remove(existing);
                 _pageCacheMap.Remove(key);
             }
 
-            var node = _pageCacheLru.AddFirst((key, bitmap));
+            var node = _pageCacheLru.AddFirst(new CacheEntry(key, bitmap, byteSize));
             _pageCacheMap[key] = node;
+            _cachedPageBytes += byteSize;
 
-            while (_pageCacheLru.Count > MaxCachedPages)
+            while (_pageCacheLru.Count > 1 &&
+                   (_pageCacheLru.Count > MaxCachedPages || _cachedPageBytes > MaxCachedPageBytes))
             {
                 var oldest = _pageCacheLru.Last;
                 if (oldest == null) break;
+                _cachedPageBytes -= oldest.Value.ByteSize;
                 _pageCacheMap.Remove(oldest.Value.Key);
                 _pageCacheLru.RemoveLast();
             }
         }
     }
 
-    private double GetEffectiveDpiScale()
-    {
-        double raw = VisualTreeHelper.GetDpi(this).DpiScaleX;
-        return Math.Clamp(raw, 1.0, 2.0);
-    }
+    private double GetEffectiveDpiScale() => _cachedDpiScale;
 
     private static (int PixelWidth, int PixelHeight) ComputeClampedRenderSize(double targetWidth, double targetHeight, double maxDim)
     {
@@ -800,19 +843,23 @@ public partial class MainWindow : Window
 
         double totalW = 0;
         double maxH = 0;
+        int pagesInRow = 1;
+
         if (!isContinuous)
         {
-            var rows = BuildPageRows();
-            if (rows.Count > 0)
+            GetNonContinuousSpreadPages(out int p1, out int p2);
+            pagesInRow = p2 > 0 ? 2 : 1;
+
+            Size s1 = GetPageSize(p1);
+            totalW = sideways ? s1.Height : s1.Width;
+            maxH = sideways ? s1.Width : s1.Height;
+
+            if (p2 > 0)
             {
-                foreach (int pageNum in rows[0])
-                {
-                    Size sz = GetPageSize(pageNum);
-                    double pw = sideways ? sz.Height : sz.Width;
-                    double ph = sideways ? sz.Width : sz.Height;
-                    totalW += pw;
-                    if (ph > maxH) maxH = ph;
-                }
+                Size s2 = GetPageSize(p2);
+                totalW += sideways ? s2.Height : s2.Width;
+                double h2 = sideways ? s2.Width : s2.Height;
+                if (h2 > maxH) maxH = h2;
             }
         }
 
@@ -824,9 +871,6 @@ public partial class MainWindow : Window
             maxH = pageH;
         }
 
-        // Account for PagesContainer margin (56 H, 60 V), page frame margin+border (22 H per page, 2 V),
-        // and rowPanel bottom margin (20 V in Continuous, 0 V in single-row layouts)
-        int pagesInRow = !isContinuous ? Math.Max(1, BuildPageRows().FirstOrDefault()?.Count ?? 1) : 1;
         double horizChrome = 56 + pagesInRow * 22 + 4;
         double vertChrome = 60 + 2 + (isContinuous ? 20 : 0) + 4;
 
@@ -841,37 +885,37 @@ public partial class MainWindow : Window
         return Math.Clamp(floored, MinZoom, MaxZoom);
     }
 
-    private List<List<int>> BuildPageRows()
+    private void GetNonContinuousSpreadPages(out int firstPage, out int secondPage)
     {
-        var rows = new List<List<int>>();
-        if (_pageCount <= 0) return rows;
-        int safe = Math.Clamp(_currentPage, 1, _pageCount);
+        secondPage = 0;
+        if (_pageCount <= 0)
+        {
+            firstPage = 0;
+            return;
+        }
 
+        int safe = Math.Clamp(_currentPage, 1, _pageCount);
         switch (_layoutMode)
         {
-            case PageLayoutMode.Continuous:
-                for (int p = 1; p <= _pageCount; p++) rows.Add([p]);
-                break;
-            case PageLayoutMode.Single:
-                rows.Add([safe]);
-                break;
             case PageLayoutMode.Facing:
-                int faceLeft = safe % 2 == 1 ? safe : safe - 1;
-                rows.Add(faceLeft + 1 <= _pageCount ? [faceLeft, faceLeft + 1] : [faceLeft]);
+                firstPage = safe % 2 == 1 ? safe : safe - 1;
+                if (firstPage + 1 <= _pageCount) secondPage = firstPage + 1;
                 break;
             case PageLayoutMode.Book:
                 if (safe == 1)
                 {
-                    rows.Add([1]);
+                    firstPage = 1;
                 }
                 else
                 {
-                    int bookLeft = safe % 2 == 0 ? safe : safe - 1;
-                    rows.Add(bookLeft + 1 <= _pageCount ? [bookLeft, bookLeft + 1] : [bookLeft]);
+                    firstPage = safe % 2 == 0 ? safe : safe - 1;
+                    if (firstPage + 1 <= _pageCount) secondPage = firstPage + 1;
                 }
                 break;
+            default:
+                firstPage = safe;
+                break;
         }
-        return rows;
     }
 
     private int GetNextPageForLayout()
@@ -912,23 +956,27 @@ public partial class MainWindow : Window
 
     private void RebuildThumbnails()
     {
-        _thumbRenderCts?.Cancel();
-        _thumbRenderCts = new CancellationTokenSource();
-
+        ReplaceCts(ref _thumbRenderCts);
         ThumbContainer.Children.Clear();
         _thumbSlots.Clear();
-        if (_pdfDoc == null || _pageCount <= 0) return;
+        _thumbnailsBuilt = false;
+
+        if (_pdfDoc == null || _pageCount <= 0 || !_sidebarOpen)
+            return;
+
+        var pageBorderBrush = (Brush)Application.Current.Resources["PageBorderColor"];
+        var textMutedBrush = (Brush)Application.Current.Resources["TextMuted"];
 
         for (int p = 1; p <= _pageCount; p++)
         {
             int pageNum = p;
             var img = new Image { Stretch = Stretch.Uniform };
-            RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.Fant);
+            RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.Linear);
             var imgBorder = new Border
             {
                 Background = Brushes.White,
-                BorderBrush = (Brush)Application.Current.Resources["PageBorderColor"],
-                BorderThickness = new Thickness(1),
+                BorderBrush = pageBorderBrush,
+                BorderThickness = BorderThickness1,
                 MinWidth = 104,
                 MinHeight = 136,
                 HorizontalAlignment = HorizontalAlignment.Center,
@@ -937,12 +985,12 @@ public partial class MainWindow : Window
 
             var numLbl = new TextBlock
             {
-                Text = pageNum.ToString(),
-                FontFamily = new FontFamily("Consolas"),
+                Text = pageNum.ToString(CultureInfo.InvariantCulture),
+                FontFamily = ConsolasFont,
                 FontSize = 11.5,
                 HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(0, 6, 0, 0),
-                Foreground = (Brush)Application.Current.Resources["TextMuted"],
+                Margin = ThumbLabelMargin,
+                Foreground = textMutedBrush,
             };
 
             var stack = new StackPanel();
@@ -951,9 +999,9 @@ public partial class MainWindow : Window
 
             var card = new Border
             {
-                CornerRadius = new CornerRadius(8),
-                Padding = new Thickness(10, 10, 10, 8),
-                Margin = new Thickness(0, 0, 0, 6),
+                CornerRadius = ThumbCardCornerRadius,
+                Padding = ThumbCardPadding,
+                Margin = ThumbCardMargin,
                 Background = Brushes.Transparent,
                 Cursor = Cursors.Hand,
                 Child = stack,
@@ -971,8 +1019,23 @@ public partial class MainWindow : Window
             };
         }
 
-        UpdateActiveHighlights();
+        _thumbnailsBuilt = true;
+        UpdateActiveHighlights(forceFullRefresh: true);
         _thumbRenderTimer.Start();
+    }
+
+    private void ReleaseThumbnailBitmaps()
+    {
+        CancelAndDispose(ref _thumbRenderCts);
+        foreach (var slot in _thumbSlots.Values)
+        {
+            if (slot.Image.Source != null)
+            {
+                slot.Image.Source = null;
+                slot.Rendered = false;
+                slot.Rendering = false;
+            }
+        }
     }
 
     private void RebuildViewportPages(int? scrollToPage = null)
@@ -983,103 +1046,39 @@ public partial class MainWindow : Window
             return;
         }
 
-        _renderCts?.Cancel();
-        _renderCts = new CancellationTokenSource();
-
+        ReplaceCts(ref _renderCts);
         PagesContainer.Children.Clear();
         _pageSlots.Clear();
+        _orderedSlots.Clear();
+        _lastHighlightedPage = -1;
 
         bool sideways = _rotation is 90 or 270;
         double dpiScale = GetEffectiveDpiScale();
         string renderKey = $"{_zoom:F3}:{_rotation}";
-        var rows = BuildPageRows();
+        var pageBorderBrush = (Brush)Application.Current.Resources["PageBorderColor"];
+        bool isContinuous = _layoutMode == PageLayoutMode.Continuous;
 
-        foreach (var row in rows)
+        // Account for PagesContainer.Margin.Top (24px)
+        double cumulativeY = PagesContainer.Margin.Top;
+
+        if (isContinuous)
         {
-            var rowPanel = new StackPanel
+            for (int pageNum = 1; pageNum <= _pageCount; pageNum++)
             {
-                Orientation = Orientation.Horizontal,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(0, 0, 0, _layoutMode == PageLayoutMode.Continuous ? 20 : 0),
-            };
-
-            foreach (int pageNum in row)
-            {
-                Size pageSize = GetPageSize(pageNum);
-                double w = Math.Max(40, Math.Round((sideways ? pageSize.Height : pageSize.Width) * _zoom));
-                double h = Math.Max(40, Math.Round((sideways ? pageSize.Width : pageSize.Height) * _zoom));
-
-                var img = new Image { Width = w, Height = h, Stretch = Stretch.Fill };
-                RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.Fant);
-
-                var placeholder = new TextBlock
-                {
-                    Text = $"Page {pageNum}",
-                    FontFamily = new FontFamily("Consolas"),
-                    FontSize = 12,
-                    Foreground = Brushes.SlateGray,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center,
-                };
-
-                var (pxW, pxH) = ComputeClampedRenderSize(w * dpiScale, h * dpiScale, MaxViewportRenderDimension);
-                var cacheKey = new RenderCacheKey(pageNum, pxW, pxH, _rotation);
-                BitmapSource? cachedBmp = TryGetCachedPage(cacheKey);
-                if (cachedBmp != null)
-                {
-                    img.Source = cachedBmp;
-                    placeholder.Visibility = Visibility.Collapsed;
-                }
-
-                var overlay = new Canvas
-                {
-                    Width = w,
-                    Height = h,
-                    Background = Brushes.Transparent,
-                    ClipToBounds = true,
-                    Cursor = Cursors.Arrow,
-                };
-
-                int captured = pageNum;
-                overlay.MouseLeftButtonDown += (s, ev) => Overlay_MouseLeftButtonDown(captured, overlay, ev);
-                overlay.MouseMove += (s, ev) => Overlay_MouseMove(captured, overlay, ev);
-                overlay.MouseLeftButtonUp += (s, ev) => Overlay_MouseLeftButtonUp(captured, overlay, ev);
-                overlay.MouseRightButtonUp += (s, ev) => Overlay_MouseRightButtonUp(captured, overlay, ev);
-
-                var inner = new Grid { Width = w, Height = h, Background = Brushes.White };
-                inner.Children.Add(placeholder);
-                inner.Children.Add(img);
-                inner.Children.Add(overlay);
-
-                var frame = new Border
-                {
-                    Background = Brushes.White,
-                    BorderBrush = (Brush)Application.Current.Resources["PageBorderColor"],
-                    BorderThickness = new Thickness(1),
-                    Margin = new Thickness(10, 0, 10, 0),
-                    Child = inner,
-                };
-
-                rowPanel.Children.Add(frame);
-                _pageSlots[pageNum] = new PageSlot
-                {
-                    PageNumber = pageNum,
-                    Frame = frame,
-                    Image = img,
-                    OverlayCanvas = overlay,
-                    Placeholder = placeholder,
-                    RowPanel = rowPanel,
-                    LogicalWidth = w,
-                    LogicalHeight = h,
-                    RenderedKey = cachedBmp != null ? renderKey : null,
-                };
+                double rowHeight = AddRowToViewport(pageNum, 0, cumulativeY, sideways, dpiScale, renderKey, pageBorderBrush, ContinuousRowMargin);
+                cumulativeY += rowHeight + 20.0;
             }
-
-            PagesContainer.Children.Add(rowPanel);
+        }
+        else
+        {
+            GetNonContinuousSpreadPages(out int p1, out int p2);
+            if (p1 > 0)
+            {
+                AddRowToViewport(p1, p2, cumulativeY, sideways, dpiScale, renderKey, pageBorderBrush, ZeroThickness);
+            }
         }
 
-        RedrawAllPageOverlays();
-        UpdateActiveHighlights();
+        UpdateActiveHighlights(forceFullRefresh: true);
         SyncToolbarState();
 
         Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
@@ -1094,106 +1093,141 @@ public partial class MainWindow : Window
         });
     }
 
-    // ---- Page Overlay Rendering (Highlights, Search Matches, Selection & Live Drag) ----
+    private double AddRowToViewport(
+        int page1,
+        int page2,
+        double topY,
+        bool sideways,
+        double dpiScale,
+        string renderKey,
+        Brush pageBorderBrush,
+        Thickness rowMargin)
+    {
+        var rowPanel = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = rowMargin,
+        };
+
+        double maxRowHeight = AddPageToRow(rowPanel, page1, topY, sideways, dpiScale, renderKey, pageBorderBrush);
+        if (page2 > 0)
+        {
+            double h2 = AddPageToRow(rowPanel, page2, topY, sideways, dpiScale, renderKey, pageBorderBrush);
+            if (h2 > maxRowHeight) maxRowHeight = h2;
+        }
+
+        PagesContainer.Children.Add(rowPanel);
+        return maxRowHeight + 2.0; // Frame top+bottom border
+    }
+
+    private double AddPageToRow(
+        StackPanel rowPanel,
+        int pageNum,
+        double topY,
+        bool sideways,
+        double dpiScale,
+        string renderKey,
+        Brush pageBorderBrush)
+    {
+        Size pageSize = GetPageSize(pageNum);
+        double w = Math.Max(40, Math.Round((sideways ? pageSize.Height : pageSize.Width) * _zoom));
+        double h = Math.Max(40, Math.Round((sideways ? pageSize.Width : pageSize.Height) * _zoom));
+
+        var img = new Image { Width = w, Height = h, Stretch = Stretch.Fill };
+        RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.Fant);
+
+        var placeholder = new TextBlock
+        {
+            Text = $"Page {pageNum}",
+            FontFamily = ConsolasFont,
+            FontSize = 12,
+            Foreground = Brushes.SlateGray,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
+        var (pxW, pxH) = ComputeClampedRenderSize(w * dpiScale, h * dpiScale, MaxViewportRenderDimension);
+        var cacheKey = new RenderCacheKey(pageNum, pxW, pxH, _rotation);
+        BitmapSource? cachedBmp = TryGetCachedPage(cacheKey);
+        if (cachedBmp != null)
+        {
+            img.Source = cachedBmp;
+            placeholder.Visibility = Visibility.Collapsed;
+        }
+
+        var overlay = new PageOverlayVisual(
+            pageNum,
+            _highlights,
+            _searchMatches,
+            () => _activeMatchIndex,
+            () => _rotation,
+            () => (_selectedPage, _selectedRects),
+            GetLiveDragBox)
+        {
+            Width = w,
+            Height = h,
+            Cursor = Cursors.Arrow,
+        };
+
+        int captured = pageNum;
+        overlay.MouseLeftButtonDown += (_, ev) => Overlay_MouseLeftButtonDown(captured, overlay, ev);
+        overlay.MouseMove += (_, ev) => Overlay_MouseMove(captured, overlay, ev);
+        overlay.MouseLeftButtonUp += (_, ev) => Overlay_MouseLeftButtonUp(captured, overlay, ev);
+        overlay.MouseRightButtonUp += (_, ev) => Overlay_MouseRightButtonUp(captured, overlay, ev);
+
+        var inner = new Grid { Width = w, Height = h, Background = Brushes.White };
+        inner.Children.Add(placeholder);
+        inner.Children.Add(img);
+        inner.Children.Add(overlay);
+
+        var frame = new Border
+        {
+            Background = Brushes.White,
+            BorderBrush = pageBorderBrush,
+            BorderThickness = BorderThickness1,
+            Margin = PageFrameMargin,
+            Child = inner,
+        };
+
+        rowPanel.Children.Add(frame);
+        var slot = new PageSlot
+        {
+            PageNumber = pageNum,
+            Frame = frame,
+            Image = img,
+            Overlay = overlay,
+            Placeholder = placeholder,
+            LogicalWidth = w,
+            LogicalHeight = h,
+            TopY = topY,
+            RenderedKey = cachedBmp != null ? renderKey : null,
+        };
+        _pageSlots[pageNum] = slot;
+        _orderedSlots.Add(slot);
+        return h;
+    }
+
+    private (bool IsBoxDragging, int DragPage, Rect BoxRect) GetLiveDragBox()
+    {
+        if (!_isDragging || !_isBoxSelecting)
+            return (false, 0, Rect.Empty);
+
+        double left = Math.Min(_dragStart.X, _dragCurrent.X);
+        double top = Math.Min(_dragStart.Y, _dragCurrent.Y);
+        double rw = Math.Abs(_dragCurrent.X - _dragStart.X);
+        double rh = Math.Abs(_dragCurrent.Y - _dragStart.Y);
+        return (true, _dragPageNumber, new Rect(left, top, rw, rh));
+    }
+
+    // ---- Page Overlay Redraw (Zero-Allocation Retained Visual Invalidation) ----
 
     private void RedrawAllPageOverlays()
     {
-        foreach (var slot in _pageSlots.Values)
+        for (int i = 0; i < _orderedSlots.Count; i++)
         {
-            RedrawPageOverlay(slot);
+            _orderedSlots[i].Overlay.InvalidateVisual();
         }
-    }
-
-    private void RedrawPageOverlay(PageSlot slot)
-    {
-        var canvas = slot.OverlayCanvas;
-        canvas.Children.Clear();
-
-        double w = slot.LogicalWidth;
-        double h = slot.LogicalHeight;
-
-        // 1. User highlights
-        foreach (var hl in _highlights)
-        {
-            if (hl.PageNumber != slot.PageNumber) continue;
-            var fill = new SolidColorBrush(GetHighlightFillColor(hl.Color));
-            foreach (var r in hl.Rects)
-            {
-                var rot = RotateRectForward(r, _rotation);
-                AddOverlayRect(canvas, rot.X * w, rot.Y * h, rot.W * w, rot.H * h, fill, null, 0);
-            }
-        }
-
-        // 2. Search matches
-        var matchFill = new SolidColorBrush(Color.FromArgb(115, 250, 204, 21));
-        var matchStroke = new SolidColorBrush(Color.FromArgb(170, 202, 138, 4));
-        var activeFill = new SolidColorBrush(Color.FromArgb(135, 249, 115, 22));
-        var activeStroke = new SolidColorBrush(Color.FromRgb(234, 88, 12));
-
-        for (int i = 0; i < _searchMatches.Count; i++)
-        {
-            var m = _searchMatches[i];
-            if (m.PageNumber != slot.PageNumber) continue;
-            bool isCurrent = i == _activeMatchIndex;
-            foreach (var r in m.Rects)
-            {
-                var rot = RotateRectForward(r, _rotation);
-                AddOverlayRect(
-                    canvas,
-                    rot.X * w,
-                    rot.Y * h,
-                    rot.W * w,
-                    rot.H * h,
-                    isCurrent ? activeFill : matchFill,
-                    isCurrent ? activeStroke : matchStroke,
-                    isCurrent ? 1.8 : 1.0);
-            }
-        }
-
-        // 3. Active cursor text/table selection
-        if (_selectedPage == slot.PageNumber && _selectedRects.Count > 0)
-        {
-            var selFill = new SolidColorBrush(Color.FromArgb(78, 37, 99, 235));
-            foreach (var r in _selectedRects)
-            {
-                var rot = RotateRectForward(r, _rotation);
-                AddOverlayRect(canvas, rot.X * w, rot.Y * h, rot.W * w, rot.H * h, selFill, null, 0);
-            }
-        }
-
-        // 4. Live drag preview box (Alt+Drag table-column box selection)
-        if (_isDragging && _dragPageNumber == slot.PageNumber && _isBoxSelecting)
-        {
-            double left = Math.Min(_dragStart.X, _dragCurrent.X);
-            double top = Math.Min(_dragStart.Y, _dragCurrent.Y);
-            double rw = Math.Abs(_dragCurrent.X - _dragStart.X);
-            double rh = Math.Abs(_dragCurrent.Y - _dragStart.Y);
-            if (rw >= 2 && rh >= 2)
-            {
-                var fill = new SolidColorBrush(Color.FromArgb(56, 37, 99, 235));
-                var stroke = new SolidColorBrush(Color.FromRgb(37, 99, 235));
-                AddOverlayRect(canvas, left, top, rw, rh, fill, stroke, 1.2);
-            }
-        }
-    }
-
-    private static void AddOverlayRect(Canvas canvas, double x, double y, double w, double h, Brush fill, Brush? stroke, double strokeThickness)
-    {
-        if (w <= 0.5 || h <= 0.5) return;
-        var rect = new WpfRectShape
-        {
-            Width = Math.Max(2, w),
-            Height = Math.Max(2, h),
-            Fill = fill,
-            Stroke = stroke,
-            StrokeThickness = strokeThickness,
-            RadiusX = 2,
-            RadiusY = 2,
-            IsHitTestVisible = false,
-        };
-        Canvas.SetLeft(rect, x);
-        Canvas.SetTop(rect, y);
-        canvas.Children.Add(rect);
     }
 
     private void ClearSelection()
@@ -1202,39 +1236,58 @@ public partial class MainWindow : Window
         _selectedText = string.Empty;
         _selectedRects.Clear();
         _selAnchorGlyph = -1;
+        _lastDragFocusGlyph = -1;
     }
 
-    private Point DisplayPointToUnrotatedNorm(Point pt, Canvas overlay)
+    private (float X, float Y) DisplayPointToUnrotatedNorm(Point pt, PageOverlayVisual overlay)
     {
-        double nx = Math.Clamp(pt.X / Math.Max(1.0, overlay.Width), 0.0, 1.0);
-        double ny = Math.Clamp(pt.Y / Math.Max(1.0, overlay.Height), 0.0, 1.0);
-        var inv = RotateRectInverse(new NormRect(nx, ny, 0, 0), _rotation);
-        return new Point(inv.X, inv.Y);
+        float nx = (float)Math.Clamp(pt.X / Math.Max(1.0, overlay.Width), 0.0, 1.0);
+        float ny = (float)Math.Clamp(pt.Y / Math.Max(1.0, overlay.Height), 0.0, 1.0);
+        if (_rotation == 0) return (nx, ny);
+        NormRectF inv = PageTextIndex.RotateRectInverse(new NormRectF(nx, ny, 0f, 0f), _rotation);
+        return (inv.X, inv.Y);
     }
 
-    private int FindNearestGlyphIndex(int pageNum, Point unrotatedPt, bool requireNearText = false)
+    /// <summary>
+    /// Fast line-indexed glyph hit test (checks ~40 visual lines instead of scanning all 3,000+ glyphs).
+    /// </summary>
+    private int FindNearestGlyphIndex(int pageNum, float ux, float uy, bool requireNearText = false)
     {
-        if (!_textIndex.TryGetValue(pageNum, out var index) || index.Glyphs.Count == 0)
+        if (!_textIndex.TryGetValue(pageNum, out var index) || index.Glyphs.Length == 0)
             return -1;
 
+        var lines = index.Lines;
+        var glyphs = index.Glyphs;
         int bestIdx = -1;
-        double bestScore = double.MaxValue;
+        float bestScore = float.MaxValue;
 
-        for (int i = 0; i < index.Glyphs.Count; i++)
+        for (int li = 0; li < lines.Length; li++)
         {
-            var r = index.Glyphs[i].Rect;
-            double dx = unrotatedPt.X < r.X ? r.X - unrotatedPt.X : (unrotatedPt.X > r.X + r.W ? unrotatedPt.X - (r.X + r.W) : 0.0);
-            double dy = unrotatedPt.Y < r.Y ? r.Y - unrotatedPt.Y : (unrotatedPt.Y > r.Y + r.H ? unrotatedPt.Y - (r.Y + r.H) : 0.0);
+            ref readonly TextLineSpan line = ref lines[li];
+            float lineDy = uy < line.MinY ? line.MinY - uy : (uy > line.MaxY ? uy - line.MaxY : 0f);
+            float lineH = line.MaxY - line.MinY;
 
-            if (requireNearText && (dx > Math.Max(0.015, r.H * 1.1) || dy > Math.Max(0.012, r.H * 0.85)))
+            if (requireNearText && lineDy > MathF.Max(0.012f, lineH * 0.85f))
+                continue;
+            if (!requireNearText && lineDy * 8f > bestScore)
                 continue;
 
-            // Strongly prefer glyphs on the same visual line as the cursor
-            double score = dy * 8.0 + dx;
-            if (score < bestScore)
+            int endGlyph = line.FirstGlyph + line.GlyphCount;
+            for (int i = line.FirstGlyph; i < endGlyph; i++)
             {
-                bestScore = score;
-                bestIdx = i;
+                ref readonly GlyphEntry g = ref glyphs[i];
+                float dx = ux < g.X ? g.X - ux : (ux > g.X + g.W ? ux - (g.X + g.W) : 0f);
+                float dy = uy < g.Y ? g.Y - uy : (uy > g.Y + g.H ? uy - (g.Y + g.H) : 0f);
+
+                if (requireNearText && (dx > MathF.Max(0.015f, g.H * 1.1f) || dy > MathF.Max(0.012f, g.H * 0.85f)))
+                    continue;
+
+                float score = dy * 8f + dx;
+                if (score < bestScore)
+                {
+                    bestScore = score;
+                    bestIdx = i;
+                }
             }
         }
 
@@ -1243,111 +1296,114 @@ public partial class MainWindow : Window
 
     private void ApplyGlyphRangeSelection(int pageNum, int idxA, int idxB)
     {
-        if (!_textIndex.TryGetValue(pageNum, out var index) || index.Glyphs.Count == 0 || idxA < 0 || idxB < 0)
+        if (!_textIndex.TryGetValue(pageNum, out var index) || index.Glyphs.Length == 0 || idxA < 0 || idxB < 0)
         {
             ClearSelection();
             return;
         }
 
-        int start = Math.Clamp(Math.Min(idxA, idxB), 0, index.Glyphs.Count - 1);
-        int end = Math.Clamp(Math.Max(idxA, idxB), 0, index.Glyphs.Count - 1);
+        var glyphs = index.Glyphs;
+        int start = Math.Clamp(Math.Min(idxA, idxB), 0, glyphs.Length - 1);
+        int end = Math.Clamp(Math.Max(idxA, idxB), 0, glyphs.Length - 1);
 
-        var sb = new StringBuilder();
-        var lineRects = new List<NormRect>();
+        var sb = new StringBuilder(end - start + 16);
+        _selectedRects.Clear();
 
         int currentLine = -1;
-        double minX = 0, minY = 0, maxX = 0, maxY = 0;
-        GlyphBox? prevOnLine = null;
+        float minX = 0, minY = 0, maxX = 0, maxY = 0;
+        int prevGlyphIdx = -1;
 
         for (int i = start; i <= end; i++)
         {
-            var g = index.Glyphs[i];
+            ref readonly GlyphEntry g = ref glyphs[i];
             if (g.LineIndex != currentLine)
             {
                 if (currentLine != -1)
                 {
-                    lineRects.Add(new NormRect(minX, minY, Math.Max(0.004, maxX - minX), Math.Max(0.008, maxY - minY)));
+                    _selectedRects.Add(new NormRectF(minX, minY, MathF.Max(0.004f, maxX - minX), MathF.Max(0.008f, maxY - minY)));
                     sb.AppendLine();
                 }
                 currentLine = g.LineIndex;
-                minX = g.Rect.X;
-                minY = g.Rect.Y;
-                maxX = g.Rect.X + g.Rect.W;
-                maxY = g.Rect.Y + g.Rect.H;
-                prevOnLine = null;
+                minX = g.X;
+                minY = g.Y;
+                maxX = g.X + g.W;
+                maxY = g.Y + g.H;
+                prevGlyphIdx = -1;
             }
             else
             {
-                minX = Math.Min(minX, g.Rect.X);
-                minY = Math.Min(minY, g.Rect.Y);
-                maxX = Math.Max(maxX, g.Rect.X + g.Rect.W);
-                maxY = Math.Max(maxY, g.Rect.Y + g.Rect.H);
+                if (g.X < minX) minX = g.X;
+                if (g.Y < minY) minY = g.Y;
+                float gx2 = g.X + g.W;
+                float gy2 = g.Y + g.H;
+                if (gx2 > maxX) maxX = gx2;
+                if (gy2 > maxY) maxY = gy2;
             }
 
-            if (prevOnLine.HasValue)
+            ReadOnlySpan<char> gText = index.GetGlyphSpan(i);
+            if (prevGlyphIdx >= 0)
             {
-                var pr = prevOnLine.Value.Rect;
-                double gap = g.Rect.X - (pr.X + pr.W);
-                double refH = Math.Max(pr.H, g.Rect.H);
-                if (gap > refH * 1.35)
-                    sb.Append('\t'); // Preserve table column separation
-                else if (gap > refH * 0.25 && !string.IsNullOrWhiteSpace(g.Text))
+                ref readonly GlyphEntry pr = ref glyphs[prevGlyphIdx];
+                float gap = g.X - (pr.X + pr.W);
+                float refH = MathF.Max(pr.H, g.H);
+                if (gap > refH * 1.35f)
+                    sb.Append('\t');
+                else if (gap > refH * 0.25f && gText.Length > 0 && !char.IsWhiteSpace(gText[0]))
                     sb.Append(' ');
             }
 
-            sb.Append(g.Text);
-            prevOnLine = g;
+            sb.Append(gText);
+            prevGlyphIdx = i;
         }
 
         if (currentLine != -1)
         {
-            lineRects.Add(new NormRect(minX, minY, Math.Max(0.004, maxX - minX), Math.Max(0.008, maxY - minY)));
+            _selectedRects.Add(new NormRectF(minX, minY, MathF.Max(0.004f, maxX - minX), MathF.Max(0.008f, maxY - minY)));
         }
 
         _selectedPage = pageNum;
         _selectedText = sb.ToString().Trim();
-        _selectedRects.Clear();
-        _selectedRects.AddRange(lineRects);
     }
 
-    private static bool IsWordChar(string s)
+    private static bool IsWordChar(ReadOnlySpan<char> s)
     {
-        if (string.IsNullOrEmpty(s)) return false;
+        if (s.IsEmpty) return false;
         char c = s[0];
         return char.IsLetterOrDigit(c) || c == '_';
     }
 
     private void SelectWordOrLineAt(int pageNum, int glyphIdx, bool wholeLine)
     {
-        if (!_textIndex.TryGetValue(pageNum, out var index) || glyphIdx < 0 || glyphIdx >= index.Glyphs.Count)
+        if (!_textIndex.TryGetValue(pageNum, out var index) || glyphIdx < 0 || glyphIdx >= index.Glyphs.Length)
             return;
 
-        int lineIdx = index.Glyphs[glyphIdx].LineIndex;
+        var glyphs = index.Glyphs;
+        ushort lineIdx = glyphs[glyphIdx].LineIndex;
         int start = glyphIdx;
         int end = glyphIdx;
 
         if (wholeLine)
         {
-            while (start > 0 && index.Glyphs[start - 1].LineIndex == lineIdx) start--;
-            while (end + 1 < index.Glyphs.Count && index.Glyphs[end + 1].LineIndex == lineIdx) end++;
+            while (start > 0 && glyphs[start - 1].LineIndex == lineIdx) start--;
+            while (end + 1 < glyphs.Length && glyphs[end + 1].LineIndex == lineIdx) end++;
         }
         else
         {
-            bool targetWord = IsWordChar(index.Glyphs[glyphIdx].Text);
-            while (start > 0 && index.Glyphs[start - 1].LineIndex == lineIdx)
+            bool targetWord = IsWordChar(index.GetGlyphSpan(glyphIdx));
+            while (start > 0 && glyphs[start - 1].LineIndex == lineIdx)
             {
-                var prev = index.Glyphs[start - 1];
-                var curr = index.Glyphs[start];
-                double gap = curr.Rect.X - (prev.Rect.X + prev.Rect.W);
-                if (gap > Math.Max(prev.Rect.H, curr.Rect.H) * 0.3 || IsWordChar(prev.Text) != targetWord) break;
+                ref readonly GlyphEntry prev = ref glyphs[start - 1];
+                ref readonly GlyphEntry curr = ref glyphs[start];
+                float gap = curr.X - (prev.X + prev.W);
+                if (gap > MathF.Max(prev.H, curr.H) * 0.3f || IsWordChar(index.GetGlyphSpan(start - 1)) != targetWord) break;
                 start--;
             }
-            while (end + 1 < index.Glyphs.Count && index.Glyphs[end + 1].LineIndex == lineIdx)
+            while (end + 1 < glyphs.Length && glyphs[end + 1].LineIndex == lineIdx)
             {
-                var curr = index.Glyphs[end];
-                var next = index.Glyphs[end + 1];
-                double gap = next.Rect.X - (curr.Rect.X + curr.Rect.W);
-                if (gap > Math.Max(curr.Rect.H, next.Rect.H) * 0.3 || IsWordChar(next.Text) != targetWord) break;
+                ref readonly GlyphEntry curr = ref glyphs[end];
+                ref readonly GlyphEntry next = ref glyphs[end + 1];
+                float gap = next.X - (curr.X + curr.W);
+                if (gap > MathF.Max(curr.H, next.H) * 0.3f || IsWordChar(index.GetGlyphSpan(end + 1)) != targetWord) break;
                 end++;
             }
         }
@@ -1356,17 +1412,18 @@ public partial class MainWindow : Window
         RedrawAllPageOverlays();
     }
 
-    private void Overlay_MouseLeftButtonDown(int pageNum, Canvas overlay, MouseButtonEventArgs e)
+    private void Overlay_MouseLeftButtonDown(int pageNum, PageOverlayVisual overlay, MouseButtonEventArgs e)
     {
         Keyboard.ClearFocus();
         SetActivePageOnly(pageNum);
-        Point pt = e.GetPosition(overlay);
+        RequestPageTextIndex(pageNum);
 
-        // Double-click selects word; triple-click selects entire line
-        Point unrotPt = DisplayPointToUnrotatedNorm(pt, overlay);
+        Point pt = e.GetPosition(overlay);
+        var (ux, uy) = DisplayPointToUnrotatedNorm(pt, overlay);
+
         if (e.ClickCount == 2 || e.ClickCount == 3)
         {
-            int hit = FindNearestGlyphIndex(pageNum, unrotPt, requireNearText: true);
+            int hit = FindNearestGlyphIndex(pageNum, ux, uy, requireNearText: true);
             if (hit >= 0)
             {
                 SelectWordOrLineAt(pageNum, hit, wholeLine: e.ClickCount == 3);
@@ -1375,7 +1432,6 @@ public partial class MainWindow : Window
             }
         }
 
-        // Alt+Drag enables rectangular table-column selection; regular drag selects text character-by-character
         bool altHeld = (Keyboard.Modifiers & ModifierKeys.Alt) != 0;
         _isDragging = true;
         _isBoxSelecting = altHeld;
@@ -1386,7 +1442,8 @@ public partial class MainWindow : Window
 
         if (!altHeld)
         {
-            _selAnchorGlyph = FindNearestGlyphIndex(pageNum, unrotPt, requireNearText: false);
+            _selAnchorGlyph = FindNearestGlyphIndex(pageNum, ux, uy, requireNearText: false);
+            _lastDragFocusGlyph = _selAnchorGlyph;
         }
 
         RedrawAllPageOverlays();
@@ -1394,15 +1451,25 @@ public partial class MainWindow : Window
         e.Handled = true;
     }
 
-    private void Overlay_MouseMove(int pageNum, Canvas overlay, MouseEventArgs e)
+    private void Overlay_MouseMove(int pageNum, PageOverlayVisual overlay, MouseEventArgs e)
     {
         Point pt = e.GetPosition(overlay);
 
         if (!_isDragging)
         {
-            Point hoverNorm = DisplayPointToUnrotatedNorm(pt, overlay);
-            bool overText = FindNearestGlyphIndex(pageNum, hoverNorm, requireNearText: true) >= 0;
-            overlay.Cursor = overText ? Cursors.IBeam : Cursors.Arrow;
+            if (!_textIndex.ContainsKey(pageNum))
+            {
+                RequestPageTextIndex(pageNum);
+                return;
+            }
+
+            var (ux, uy) = DisplayPointToUnrotatedNorm(pt, overlay);
+            bool overText = FindNearestGlyphIndex(pageNum, ux, uy, requireNearText: true) >= 0;
+            if (_pageSlots.TryGetValue(pageNum, out var hoverSlot) && hoverSlot.LastHoverOverText != overText)
+            {
+                hoverSlot.LastHoverOverText = overText;
+                overlay.Cursor = overText ? Cursors.IBeam : Cursors.Arrow;
+            }
             return;
         }
 
@@ -1412,26 +1479,26 @@ public partial class MainWindow : Window
             Math.Clamp(pt.X, 0, overlay.Width),
             Math.Clamp(pt.Y, 0, overlay.Height));
 
-        if (!_isBoxSelecting && _selAnchorGlyph >= 0)
+        if (_isBoxSelecting)
         {
-            if ((_dragCurrent - _dragStart).Length >= 3.0)
-            {
-                Point currNorm = DisplayPointToUnrotatedNorm(_dragCurrent, overlay);
-                int focusIdx = FindNearestGlyphIndex(pageNum, currNorm, requireNearText: false);
-                if (focusIdx >= 0)
-                {
-                    ApplyGlyphRangeSelection(pageNum, _selAnchorGlyph, focusIdx);
-                }
-            }
+            overlay.InvalidateVisual();
+            return;
         }
 
-        if (_pageSlots.TryGetValue(pageNum, out var slot))
+        if (_selAnchorGlyph >= 0 && (_dragCurrent - _dragStart).Length >= 3.0)
         {
-            RedrawPageOverlay(slot);
+            var (ux, uy) = DisplayPointToUnrotatedNorm(_dragCurrent, overlay);
+            int focusIdx = FindNearestGlyphIndex(pageNum, ux, uy, requireNearText: false);
+            if (focusIdx >= 0 && focusIdx != _lastDragFocusGlyph)
+            {
+                _lastDragFocusGlyph = focusIdx;
+                ApplyGlyphRangeSelection(pageNum, _selAnchorGlyph, focusIdx);
+                overlay.InvalidateVisual();
+            }
         }
     }
 
-    private void Overlay_MouseLeftButtonUp(int pageNum, Canvas overlay, MouseButtonEventArgs e)
+    private void Overlay_MouseLeftButtonUp(int pageNum, PageOverlayVisual overlay, MouseButtonEventArgs e)
     {
         if (!_isDragging || _dragPageNumber != pageNum) return;
         _isDragging = false;
@@ -1447,23 +1514,20 @@ public partial class MainWindow : Window
             _isBoxSelecting = false;
             if (rw >= 6 && rh >= 6)
             {
-                var displayNorm = new NormRect(
-                    left / Math.Max(1.0, overlay.Width),
-                    top / Math.Max(1.0, overlay.Height),
-                    rw / Math.Max(1.0, overlay.Width),
-                    rh / Math.Max(1.0, overlay.Height));
-                var unrotated = RotateRectInverse(displayNorm, _rotation);
-                var (text, lineRects) = ExtractSelectionFromRect(pageNum, unrotated);
-                _selectedPage = pageNum;
-                _selectedText = text;
-                _selectedRects.Clear();
-                if (lineRects.Count > 0) _selectedRects.AddRange(lineRects);
+                var displayNorm = new NormRectF(
+                    (float)(left / Math.Max(1.0, overlay.Width)),
+                    (float)(top / Math.Max(1.0, overlay.Height)),
+                    (float)(rw / Math.Max(1.0, overlay.Width)),
+                    (float)(rh / Math.Max(1.0, overlay.Height)));
+                NormRectF unrotated = _rotation != 0
+                    ? PageTextIndex.RotateRectInverse(displayNorm, _rotation)
+                    : displayNorm;
+                ExtractSelectionFromRect(pageNum, unrotated);
             }
             RedrawAllPageOverlays();
             return;
         }
 
-        // Regular I-beam text cursor release
         if ((_dragCurrent - _dragStart).Length < 3.0)
         {
             ClearSelection();
@@ -1471,83 +1535,111 @@ public partial class MainWindow : Window
         RedrawAllPageOverlays();
     }
 
-    private (string Text, List<NormRect> LineRects) ExtractSelectionFromRect(int pageNum, NormRect box)
+    /// <summary>
+    /// Single-pass zero-LINQ rectangular selection extractor (glyphs are already sorted by LineIndex then X).
+    /// </summary>
+    private void ExtractSelectionFromRect(int pageNum, NormRectF box)
     {
-        var rects = new List<NormRect>();
-        if (!_textIndex.TryGetValue(pageNum, out var index) || index.Glyphs.Count == 0)
-            return (string.Empty, rects);
+        _selectedPage = pageNum;
+        _selectedText = string.Empty;
+        _selectedRects.Clear();
 
-        var picked = new List<GlyphBox>();
-        foreach (var g in index.Glyphs)
+        if (!_textIndex.TryGetValue(pageNum, out var index) || index.Glyphs.Length == 0)
+            return;
+
+        float boxRight = box.X + box.W;
+        float boxBottom = box.Y + box.H;
+        var glyphs = index.Glyphs;
+        var sb = new StringBuilder(64);
+
+        int currentLine = -1;
+        float minX = 0, minY = 0, maxX = 0, maxY = 0;
+        int prevOnLineIdx = -1;
+
+        for (int i = 0; i < glyphs.Length; i++)
         {
-            double cx = g.Rect.X + g.Rect.W * 0.5;
-            double cy = g.Rect.Y + g.Rect.H * 0.5;
-            if (cx >= box.X && cx <= box.X + box.W && cy >= box.Y && cy <= box.Y + box.H)
+            ref readonly GlyphEntry g = ref glyphs[i];
+            float cx = g.X + g.W * 0.5f;
+            float cy = g.Y + g.H * 0.5f;
+            if (cx < box.X || cx > boxRight || cy < box.Y || cy > boxBottom)
+                continue;
+
+            if (g.LineIndex != currentLine)
             {
-                picked.Add(g);
-            }
-        }
-
-        if (picked.Count == 0) return (string.Empty, rects);
-
-        var grouped = picked.GroupBy(g => g.LineIndex).OrderBy(grp => grp.Key).ToList();
-        var sb = new StringBuilder();
-        for (int li = 0; li < grouped.Count; li++)
-        {
-            var line = grouped[li].OrderBy(g => g.Rect.X).ToList();
-            if (li > 0) sb.AppendLine();
-
-            double minX = line[0].Rect.X;
-            double minY = line.Min(g => g.Rect.Y);
-            double maxX = line.Max(g => g.Rect.X + g.Rect.W);
-            double maxY = line.Max(g => g.Rect.Y + g.Rect.H);
-            rects.Add(new NormRect(minX, minY, Math.Max(0.004, maxX - minX), Math.Max(0.008, maxY - minY)));
-
-            for (int i = 0; i < line.Count; i++)
-            {
-                if (i > 0)
+                if (currentLine != -1)
                 {
-                    var prev = line[i - 1].Rect;
-                    var curr = line[i].Rect;
-                    double gap = curr.X - (prev.X + prev.W);
-                    double refH = Math.Max(prev.H, curr.H);
-                    if (gap > refH * 1.35)
-                        sb.Append('\t');
-                    else if (gap > refH * 0.25 && !string.IsNullOrWhiteSpace(line[i].Text))
-                        sb.Append(' ');
+                    _selectedRects.Add(new NormRectF(minX, minY, MathF.Max(0.004f, maxX - minX), MathF.Max(0.008f, maxY - minY)));
+                    sb.AppendLine();
                 }
-                sb.Append(line[i].Text);
+                currentLine = g.LineIndex;
+                minX = g.X;
+                minY = g.Y;
+                maxX = g.X + g.W;
+                maxY = g.Y + g.H;
+                prevOnLineIdx = -1;
             }
+            else
+            {
+                if (g.X < minX) minX = g.X;
+                if (g.Y < minY) minY = g.Y;
+                float gx2 = g.X + g.W;
+                float gy2 = g.Y + g.H;
+                if (gx2 > maxX) maxX = gx2;
+                if (gy2 > maxY) maxY = gy2;
+            }
+
+            ReadOnlySpan<char> gText = index.GetGlyphSpan(i);
+            if (prevOnLineIdx >= 0)
+            {
+                ref readonly GlyphEntry prev = ref glyphs[prevOnLineIdx];
+                float gap = g.X - (prev.X + prev.W);
+                float refH = MathF.Max(prev.H, g.H);
+                if (gap > refH * 1.35f)
+                    sb.Append('\t');
+                else if (gap > refH * 0.25f && gText.Length > 0 && !char.IsWhiteSpace(gText[0]))
+                    sb.Append(' ');
+            }
+
+            sb.Append(gText);
+            prevOnLineIdx = i;
         }
 
-        return (sb.ToString().Trim(), rects);
+        if (currentLine != -1)
+        {
+            _selectedRects.Add(new NormRectF(minX, minY, MathF.Max(0.004f, maxX - minX), MathF.Max(0.008f, maxY - minY)));
+            _selectedText = sb.ToString().Trim();
+        }
     }
 
-    private void Overlay_MouseRightButtonUp(int pageNum, Canvas overlay, MouseButtonEventArgs e)
+    private void Overlay_MouseRightButtonUp(int pageNum, PageOverlayVisual overlay, MouseButtonEventArgs e)
     {
         SetActivePageOnly(pageNum);
         Point pt = e.GetPosition(overlay);
-        double nx = pt.X / Math.Max(1.0, overlay.Width);
-        double ny = pt.Y / Math.Max(1.0, overlay.Height);
+        float nx = (float)(pt.X / Math.Max(1.0, overlay.Width));
+        float ny = (float)(pt.Y / Math.Max(1.0, overlay.Height));
 
-        string? clickedHighlightId = null;
+        int clickedHighlightId = 0;
+        int pageHighlightCount = 0;
         for (int i = _highlights.Count - 1; i >= 0; i--)
         {
             var hl = _highlights[i];
             if (hl.PageNumber != pageNum) continue;
-            foreach (var r in hl.Rects)
+            pageHighlightCount++;
+            if (clickedHighlightId == 0)
             {
-                var rot = RotateRectForward(r, _rotation);
-                if (nx >= rot.X && nx <= rot.X + rot.W && ny >= rot.Y && ny <= rot.Y + rot.H)
+                var rects = hl.Rects;
+                for (int j = 0; j < rects.Length; j++)
                 {
-                    clickedHighlightId = hl.Id;
-                    break;
+                    NormRectF rot = _rotation != 0 ? PageTextIndex.RotateRectForward(rects[j], _rotation) : rects[j];
+                    if (nx >= rot.X && nx <= rot.X + rot.W && ny >= rot.Y && ny <= rot.Y + rot.H)
+                    {
+                        clickedHighlightId = hl.Id;
+                        break;
+                    }
                 }
             }
-            if (clickedHighlightId != null) break;
         }
 
-        int pageHighlightCount = _highlights.Count(h => h.PageNumber == pageNum);
         bool hasSelectedText = !string.IsNullOrEmpty(_selectedText);
         bool hasSelectionOnPage = _selectedPage == pageNum && _selectedRects.Count > 0;
 
@@ -1564,10 +1656,9 @@ public partial class MainWindow : Window
             {
                 _highlights.Add(new PageHighlight
                 {
-                    Id = Guid.NewGuid().ToString("N"),
+                    Id = ++_nextHighlightId,
                     PageNumber = pageNum,
-                    Color = _highlightColor,
-                    Rects = [.. _selectedRects],
+                    Rects = _selectedRects.ToArray(),
                 });
                 ClearSelection();
                 RedrawAllPageOverlays();
@@ -1575,9 +1666,9 @@ public partial class MainWindow : Window
         };
         menu.Items.Add(hlSelItem);
 
-        if (clickedHighlightId != null)
+        if (clickedHighlightId != 0)
         {
-            string targetId = clickedHighlightId;
+            int targetId = clickedHighlightId;
             var remItem = new MenuItem { Header = "Remove Highlight" };
             remItem.Click += (_, _) =>
             {
@@ -1622,28 +1713,40 @@ public partial class MainWindow : Window
         if (string.IsNullOrEmpty(_selectedText)) return;
         try
         {
-            Clipboard.SetText(_selectedText);
+            if (!NativeWinApi.TrySetClipboardText(_hwnd, _selectedText))
+            {
+                Clipboard.SetText(_selectedText);
+            }
             ShowToast("Copied text to clipboard");
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, $"Could not copy text:\n{ex.Message}", "Just a PDF Reader", MessageBoxButton.OK, MessageBoxImage.Warning);
+            ShowWarning($"Could not copy text:\n{ex.Message}");
         }
     }
 
     private async Task<BitmapSource> RenderWholePageWithHighlightsAsync(int pageNumber)
     {
         if (_pdfDoc == null) throw new InvalidOperationException("No document loaded.");
-        using WinPdf.PdfPage page = _pdfDoc.GetPage((uint)(pageNumber - 1));
+        Size pageSize = GetPageSize(pageNumber);
         bool sideways = _rotation is 90 or 270;
-        double baseW = sideways ? page.Size.Height : page.Size.Width;
-        double baseH = sideways ? page.Size.Width : page.Size.Height;
+        double baseW = sideways ? pageSize.Height : pageSize.Width;
+        double baseH = sideways ? pageSize.Width : pageSize.Height;
         double targetW = Math.Round(baseW * 2.2);
         double targetH = Math.Round(baseH * 2.2);
 
         BitmapSource rawBmp = await RenderPdfPageBitmapAsync(pageNumber, targetW, targetH, _rotation);
-        var pageHighlights = _highlights.Where(h => h.PageNumber == pageNumber).ToList();
-        if (pageHighlights.Count == 0) return rawBmp;
+
+        bool hasPageHighlight = false;
+        for (int i = 0; i < _highlights.Count; i++)
+        {
+            if (_highlights[i].PageNumber == pageNumber)
+            {
+                hasPageHighlight = true;
+                break;
+            }
+        }
+        if (!hasPageHighlight) return rawBmp;
 
         int pxW = rawBmp.PixelWidth;
         int pxH = rawBmp.PixelHeight;
@@ -1651,13 +1754,15 @@ public partial class MainWindow : Window
         using (DrawingContext dc = visual.RenderOpen())
         {
             dc.DrawImage(rawBmp, new Rect(0, 0, pxW, pxH));
-            foreach (var hl in pageHighlights)
+            for (int i = 0; i < _highlights.Count; i++)
             {
-                var brush = new SolidColorBrush(GetHighlightFillColor(hl.Color));
-                foreach (var r in hl.Rects)
+                var hl = _highlights[i];
+                if (hl.PageNumber != pageNumber) continue;
+                var rects = hl.Rects;
+                for (int j = 0; j < rects.Length; j++)
                 {
-                    var rot = RotateRectForward(r, _rotation);
-                    dc.DrawRectangle(brush, null, new Rect(rot.X * pxW, rot.Y * pxH, rot.W * pxW, rot.H * pxH));
+                    NormRectF rot = _rotation != 0 ? PageTextIndex.RotateRectForward(rects[j], _rotation) : rects[j];
+                    dc.DrawRectangle(PageOverlayVisual.HighlightFillBrush, null, new Rect(rot.X * pxW, rot.Y * pxH, rot.W * pxW, rot.H * pxH));
                 }
             }
         }
@@ -1666,6 +1771,17 @@ public partial class MainWindow : Window
         composed.Render(visual);
         composed.Freeze();
         return composed;
+    }
+
+    private static Task SaveBitmapAsPngAsync(BitmapSource bmp, string outputPath)
+    {
+        return Task.Run(() =>
+        {
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(bmp));
+            using var fs = File.Create(outputPath);
+            encoder.Save(fs);
+        });
     }
 
     private async Task CopyWholePageScreenshotAsync(int pageNumber)
@@ -1678,7 +1794,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, $"Screenshot failed:\n{ex.Message}", "Just a PDF Reader", MessageBoxButton.OK, MessageBoxImage.Error);
+            ShowError($"Screenshot failed:\n{ex.Message}");
         }
     }
 
@@ -1696,15 +1812,12 @@ public partial class MainWindow : Window
             if (dlg.ShowDialog(this) != true) return;
 
             BitmapSource bmp = await RenderWholePageWithHighlightsAsync(pageNumber);
-            var encoder = new PngBitmapEncoder();
-            encoder.Frames.Add(BitmapFrame.Create(bmp));
-            await using var fs = File.Create(dlg.FileName);
-            encoder.Save(fs);
+            await SaveBitmapAsPngAsync(bmp, dlg.FileName);
             ShowToast($"Saved Page {pageNumber} screenshot");
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, $"Could not save screenshot:\n{ex.Message}", "Just a PDF Reader", MessageBoxButton.OK, MessageBoxImage.Error);
+            ShowError($"Could not save screenshot:\n{ex.Message}");
         }
     }
 
@@ -1740,19 +1853,18 @@ public partial class MainWindow : Window
                 baseName = baseName.Replace(invalid, '_');
             }
 
-            int digits = Math.Max(2, _pageCount.ToString().Length);
+            int digits = Math.Max(2, _pageCount.ToString(CultureInfo.InvariantCulture).Length);
             string padFormat = new string('0', digits);
 
             for (int p = 1; p <= _pageCount; p++)
             {
                 ShowToast($"Saving page {p}/{_pageCount}...");
                 BitmapSource bmp = await RenderWholePageWithHighlightsAsync(p);
-                var encoder = new PngBitmapEncoder();
-                encoder.Frames.Add(BitmapFrame.Create(bmp));
-                string outPath = IoPath.Combine(destFolder, $"{baseName}-page-{p.ToString(padFormat)}.png");
-                await using var fs = File.Create(outPath);
-                encoder.Save(fs);
+                string outPath = IoPath.Combine(destFolder, $"{baseName}-page-{p.ToString(padFormat, CultureInfo.InvariantCulture)}.png");
+                await SaveBitmapAsPngAsync(bmp, outPath);
             }
+
+            NativeWinApi.TrimWorkingSet();
 
             string folderLabel = IoPath.GetFileName(destFolder.TrimEnd(IoPath.DirectorySeparatorChar, IoPath.AltDirectorySeparatorChar));
             if (string.IsNullOrEmpty(folderLabel)) folderLabel = destFolder;
@@ -1760,7 +1872,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, $"Could not save whole file screenshots:\n{ex.Message}", "Just a PDF Reader", MessageBoxButton.OK, MessageBoxImage.Error);
+            ShowError($"Could not save whole file screenshots:\n{ex.Message}");
         }
     }
 
@@ -1782,6 +1894,11 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (!_fullTextIndexed)
+        {
+            RequestFullTextIndexForSearch();
+        }
+
         for (int p = 1; p <= _pageCount; p++)
         {
             if (!_textIndex.TryGetValue(p, out var idx) || string.IsNullOrEmpty(idx.FullText))
@@ -1793,8 +1910,8 @@ public partial class MainWindow : Window
                 int found = idx.FullText.IndexOf(query, pos, StringComparison.OrdinalIgnoreCase);
                 if (found < 0) break;
 
-                var matchRects = ComputeRectsForCharRange(idx, found, query.Length);
-                if (matchRects.Count > 0)
+                NormRectF[] matchRects = ComputeRectsForCharRange(idx, found, query.Length);
+                if (matchRects.Length > 0)
                 {
                     _searchMatches.Add(new SearchMatch { PageNumber = p, Rects = matchRects });
                 }
@@ -1813,55 +1930,70 @@ public partial class MainWindow : Window
         }
         else
         {
-            SearchCountText.Text = "0/0";
+            SearchCountText.Text = _fullTextIndexingInProgress ? "..." : "0/0";
             BtnFindPrev.IsEnabled = false;
             BtnFindNext.IsEnabled = false;
             RedrawAllPageOverlays();
         }
     }
 
-    private static List<NormRect> ComputeRectsForCharRange(PageTextIndex idx, int start, int length)
+    private static NormRectF[] ComputeRectsForCharRange(PageTextIndex idx, int start, int length)
     {
-        var glyphs = new List<GlyphBox>();
-        int end = Math.Min(idx.CharToGlyph.Count, start + length);
+        var charToGlyph = idx.CharToGlyph;
+        var glyphs = idx.Glyphs;
+        int end = Math.Min(charToGlyph.Length, start + length);
+
+        var rects = new List<NormRectF>(2);
         int lastGlyphIdx = -1;
+        bool hasLine = false;
+        float minX = 0, minY = 0, maxX = 0, maxY = 0;
+        float prevMidY = 0, prevH = 0;
+
         for (int i = start; i < end; i++)
         {
-            int gIdx = idx.CharToGlyph[i];
-            if (gIdx >= 0 && gIdx != lastGlyphIdx && gIdx < idx.Glyphs.Count)
-            {
-                glyphs.Add(idx.Glyphs[gIdx]);
-                lastGlyphIdx = gIdx;
-            }
-        }
-        if (glyphs.Count == 0) return [];
+            int gIdx = charToGlyph[i];
+            if (gIdx < 0 || gIdx == lastGlyphIdx || gIdx >= glyphs.Length) continue;
+            lastGlyphIdx = gIdx;
 
-        // Group into line boxes so multi-line matches stay crisp
-        var rects = new List<NormRect>();
-        var currentLine = new List<GlyphBox> { glyphs[0] };
-        for (int i = 1; i < glyphs.Count; i++)
+            ref readonly GlyphEntry g = ref glyphs[gIdx];
+            float currMidY = g.Y + g.H * 0.5f;
+
+            if (!hasLine)
+            {
+                hasLine = true;
+                minX = g.X;
+                minY = g.Y;
+                maxX = g.X + g.W;
+                maxY = g.Y + g.H;
+            }
+            else if (MathF.Abs(currMidY - prevMidY) > MathF.Max(prevH, g.H) * 0.7f)
+            {
+                rects.Add(new NormRectF(minX, minY, MathF.Max(0.008f, maxX - minX), MathF.Max(0.012f, maxY - minY)));
+                minX = g.X;
+                minY = g.Y;
+                maxX = g.X + g.W;
+                maxY = g.Y + g.H;
+            }
+            else
+            {
+                if (g.X < minX) minX = g.X;
+                if (g.Y < minY) minY = g.Y;
+                float gx2 = g.X + g.W;
+                float gy2 = g.Y + g.H;
+                if (gx2 > maxX) maxX = gx2;
+                if (gy2 > maxY) maxY = gy2;
+            }
+
+            prevMidY = currMidY;
+            prevH = g.H;
+        }
+
+        if (hasLine)
         {
-            var prev = currentLine[^1].Rect;
-            var curr = glyphs[i].Rect;
-            double dy = Math.Abs((curr.Y + curr.H * 0.5) - (prev.Y + prev.H * 0.5));
-            if (dy > Math.Max(prev.H, curr.H) * 0.7)
-            {
-                rects.Add(UnionGlyphRects(currentLine));
-                currentLine.Clear();
-            }
-            currentLine.Add(glyphs[i]);
+            rects.Add(new NormRectF(minX, minY, MathF.Max(0.008f, maxX - minX), MathF.Max(0.012f, maxY - minY)));
         }
-        rects.Add(UnionGlyphRects(currentLine));
-        return rects;
-    }
 
-    private static NormRect UnionGlyphRects(List<GlyphBox> group)
-    {
-        double minX = group.Min(g => g.Rect.X);
-        double minY = group.Min(g => g.Rect.Y);
-        double maxX = group.Max(g => g.Rect.X + g.Rect.W);
-        double maxY = group.Max(g => g.Rect.Y + g.Rect.H);
-        return new NormRect(minX, minY, Math.Max(0.008, maxX - minX), Math.Max(0.012, maxY - minY));
+        return rects.Count == 0 ? Array.Empty<NormRectF>() : rects.ToArray();
     }
 
     private void NavigateToSearchMatch(int index)
@@ -1873,14 +2005,12 @@ public partial class MainWindow : Window
         JumpToPage(match.PageNumber);
         RedrawAllPageOverlays();
 
-        if (_layoutMode == PageLayoutMode.Continuous && _pageSlots.TryGetValue(match.PageNumber, out var slot) && match.Rects.Count > 0)
+        if (_layoutMode == PageLayoutMode.Continuous && _pageSlots.TryGetValue(match.PageNumber, out var slot) && match.Rects.Length > 0)
         {
-            var rot = RotateRectForward(match.Rects[0], _rotation);
+            NormRectF rot = _rotation != 0 ? PageTextIndex.RotateRectForward(match.Rects[0], _rotation) : match.Rects[0];
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
             {
-                if (!PagesContainer.IsAncestorOf(slot.RowPanel)) return;
-                Point pos = slot.RowPanel.TransformToAncestor(PagesContainer).Transform(new Point(0, 0));
-                double matchY = pos.Y + rot.Y * slot.LogicalHeight;
+                double matchY = slot.TopY + rot.Y * slot.LogicalHeight;
                 double targetScroll = Math.Max(0, matchY - ViewportScroll.ViewportHeight * 0.35);
                 _programmaticScroll = true;
                 ViewportScroll.ScrollToVerticalOffset(targetScroll);
@@ -1909,7 +2039,7 @@ public partial class MainWindow : Window
         PdfRenderPool? pool = _renderPool;
         if (pool == null) throw new InvalidOperationException("No document loaded.");
 
-        BitmapSource result = await Task.Run(async () =>
+        return await Task.Run(async () =>
         {
             token.ThrowIfCancellationRequested();
             WinPdf.PdfDocument workerDoc = await pool.RentAsync(token).ConfigureAwait(false);
@@ -1935,23 +2065,34 @@ public partial class MainWindow : Window
                     BitmapEncoderId = WinBitmapEncoder.BmpEncoderId,
                 };
 
-                using var winStream = new InMemoryRandomAccessStream();
-                await page.RenderToStreamAsync(winStream, options).AsTask(token).ConfigureAwait(false);
-                token.ThrowIfCancellationRequested();
-                winStream.Seek(0);
+                BitmapImage bmp;
+                using (var winStream = new InMemoryRandomAccessStream())
+                {
+                    await page.RenderToStreamAsync(winStream, options).AsTask(token).ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
+                    winStream.Seek(0);
 
-                using Stream netStream = winStream.AsStreamForRead();
-                var bmp = new BitmapImage();
-                bmp.BeginInit();
-                bmp.CacheOption = BitmapCacheOption.OnLoad;
-                bmp.StreamSource = netStream;
-                bmp.EndInit();
-                bmp.Freeze();
+                    using Stream netStream = winStream.AsStreamForRead();
+                    bmp = new BitmapImage();
+                    bmp.BeginInit();
+                    bmp.CreateOptions = BitmapCreateOptions.IgnoreColorProfile;
+                    bmp.CacheOption = BitmapCacheOption.OnLoad;
+                    bmp.StreamSource = netStream;
+                    bmp.EndInit();
+                    bmp.Freeze();
+                }
 
                 BitmapSource finalBmp = bmp;
                 if (rotationDeg != 0)
                 {
-                    var rotated = new TransformedBitmap(bmp, new RotateTransform(rotationDeg));
+                    RotateTransform rotTransform = rotationDeg switch
+                    {
+                        90 => Rotate90,
+                        180 => Rotate180,
+                        270 => Rotate270,
+                        _ => CreateFrozenRotate(rotationDeg),
+                    };
+                    var rotated = new TransformedBitmap(bmp, rotTransform);
                     rotated.Freeze();
                     finalBmp = rotated;
                 }
@@ -1968,38 +2109,50 @@ public partial class MainWindow : Window
                 pool.Return(workerDoc);
             }
         }, token).ConfigureAwait(false);
-
-        return result;
     }
 
     private async Task RenderVisiblePagesAsync()
     {
-        if (_pdfDoc == null || _renderPool == null) return;
-        var token = _renderCts?.Token ?? CancellationToken.None;
+        if (_pdfDoc == null || _renderPool == null || _orderedSlots.Count == 0) return;
+        CancellationToken token = _renderCts?.Token ?? CancellationToken.None;
         double dpiScale = GetEffectiveDpiScale();
         int rotation = _rotation;
         string key = $"{_zoom:F3}:{rotation}";
-        double viewTop = ViewportScroll.VerticalOffset - 700;
-        double viewBottom = ViewportScroll.VerticalOffset + ViewportScroll.ViewportHeight + 700;
-        double viewMid = ViewportScroll.VerticalOffset + ViewportScroll.ViewportHeight * 0.5;
 
-        var candidates = new List<(PageSlot Slot, double Dist)>();
-        foreach (var slot in _pageSlots.Values)
+        double vOffset = ViewportScroll.VerticalOffset;
+        double vHeight = ViewportScroll.ViewportHeight;
+        double viewTop = vOffset - 700;
+        double viewBottom = vOffset + vHeight + 700;
+        double evictTop = vOffset - OffscreenPageEvictMargin;
+        double evictBottom = vOffset + vHeight + OffscreenPageEvictMargin;
+        double viewMid = vOffset + vHeight * 0.5;
+
+        var candidates = new List<(PageSlot Slot, double Dist)>(8);
+        for (int i = 0; i < _orderedSlots.Count; i++)
         {
-            if (token.IsCancellationRequested || slot.RenderedKey == key || slot.RenderingKey == key) continue;
-            if (!PagesContainer.IsAncestorOf(slot.RowPanel)) continue;
-
-            Point pos = slot.RowPanel.TransformToAncestor(PagesContainer).Transform(new Point(0, 0));
-            double top = pos.Y;
+            if (token.IsCancellationRequested) return;
+            PageSlot slot = _orderedSlots[i];
+            double top = slot.TopY;
             double bot = top + slot.LogicalHeight;
-            if (bot < viewTop || top > viewBottom) continue;
 
+            if (bot < viewTop || top > viewBottom)
+            {
+                // Release strong bitmap references on far off-screen pages so LRU eviction actually frees RAM
+                if ((bot < evictTop || top > evictBottom) && slot.Image.Source != null && slot.RenderingKey == null)
+                {
+                    slot.Image.Source = null;
+                    slot.RenderedKey = null;
+                    slot.Placeholder.Visibility = Visibility.Visible;
+                }
+                continue;
+            }
+
+            if (slot.RenderedKey == key || slot.RenderingKey == key) continue;
             double slotMid = (top + bot) * 0.5;
             candidates.Add((slot, Math.Abs(slotMid - viewMid)));
         }
 
-        // Queue pages closest to viewport center first; the 2-3 worker pool renders them in parallel
-        candidates.Sort((a, b) => a.Dist.CompareTo(b.Dist));
+        candidates.Sort(static (a, b) => a.Dist.CompareTo(b.Dist));
 
         if (candidates.Count > 0)
         {
@@ -2007,13 +2160,12 @@ public partial class MainWindow : Window
             try
             {
                 var tasks = new List<Task>(candidates.Count);
-                foreach (var (slot, _) in candidates)
+                for (int i = 0; i < candidates.Count; i++)
                 {
+                    PageSlot slot = candidates[i].Slot;
                     if (token.IsCancellationRequested || slot.RenderedKey == key || slot.RenderingKey == key) continue;
                     slot.RenderingKey = key;
-
-                    PageSlot capturedSlot = slot;
-                    tasks.Add(RenderSingleSlotAsync(capturedSlot));
+                    tasks.Add(RenderSingleSlotAsync(slot));
                 }
 
                 if (tasks.Count > 0)
@@ -2070,48 +2222,56 @@ public partial class MainWindow : Window
     {
         if (_pdfDoc == null || _renderPool == null || _pageCount <= 1) return;
 
-        var toPrefetch = new List<int>();
+        int[] prefetchBuf = new int[4];
+        int prefetchCount = 0;
+
+        void AddUnique(int pageNum)
+        {
+            if (pageNum < 1 || pageNum > _pageCount || pageNum == _currentPage) return;
+            for (int i = 0; i < prefetchCount; i++)
+                if (prefetchBuf[i] == pageNum) return;
+            if (prefetchCount < prefetchBuf.Length)
+                prefetchBuf[prefetchCount++] = pageNum;
+        }
+
         if (_layoutMode == PageLayoutMode.Continuous)
         {
-            if (_currentPage + 1 <= _pageCount) toPrefetch.Add(_currentPage + 1);
-            if (_currentPage - 1 >= 1) toPrefetch.Add(_currentPage - 1);
+            AddUnique(_currentPage + 1);
+            AddUnique(_currentPage - 1);
         }
         else
         {
             int next = GetNextPageForLayout();
-            if (next != _currentPage)
-            {
-                toPrefetch.Add(next);
-                if (_layoutMode is PageLayoutMode.Facing or PageLayoutMode.Book && next + 1 <= _pageCount)
-                    toPrefetch.Add(next + 1);
-            }
+            AddUnique(next);
+            if (_layoutMode is PageLayoutMode.Facing or PageLayoutMode.Book)
+                AddUnique(next + 1);
 
             int prev = GetPrevPageForLayout();
-            if (prev != _currentPage)
-            {
-                toPrefetch.Add(prev);
-                if (_layoutMode is PageLayoutMode.Facing or PageLayoutMode.Book && prev + 1 <= _pageCount && prev + 1 != _currentPage)
-                    toPrefetch.Add(prev + 1);
-            }
+            AddUnique(prev);
+            if (_layoutMode is PageLayoutMode.Facing or PageLayoutMode.Book)
+                AddUnique(prev + 1);
         }
+
+        if (prefetchCount == 0) return;
 
         bool sideways = _rotation is 90 or 270;
         double zoom = _zoom;
         int rotation = _rotation;
 
-        var tasks = new List<Task>();
-        foreach (int pageNum in toPrefetch.Distinct())
+        var tasks = new List<Task>(prefetchCount);
+        for (int i = 0; i < prefetchCount; i++)
         {
             if (token.IsCancellationRequested || Volatile.Read(ref _viewportRenderPending) > 0) return;
 
-            Size pageSize = GetPageSize(pageNum);
+            int capturedPage = prefetchBuf[i];
+            Size pageSize = GetPageSize(capturedPage);
             double w = Math.Max(40, Math.Round((sideways ? pageSize.Height : pageSize.Width) * zoom));
             double h = Math.Max(40, Math.Round((sideways ? pageSize.Width : pageSize.Height) * zoom));
 
-            int capturedPage = pageNum;
             tasks.Add(Task.Run(async () =>
             {
                 if (token.IsCancellationRequested || Volatile.Read(ref _viewportRenderPending) > 0) return;
+                NativeWinApi.SetCurrentThreadBelowNormal(true);
                 try
                 {
                     await RenderPdfPageBitmapAsync(
@@ -2127,6 +2287,10 @@ public partial class MainWindow : Window
                 {
                     // Ignore prefetch cancellation or transient errors
                 }
+                finally
+                {
+                    NativeWinApi.SetCurrentThreadBelowNormal(false);
+                }
             }, token));
         }
 
@@ -2138,28 +2302,41 @@ public partial class MainWindow : Window
 
     private async Task RenderVisibleThumbnailsAsync()
     {
-        if (_pdfDoc == null || _renderPool == null || !_sidebarOpen) return;
+        if (_pdfDoc == null || _renderPool == null || !_sidebarOpen || !_thumbnailsBuilt) return;
         if (Volatile.Read(ref _viewportRenderPending) > 0)
         {
             _thumbRenderTimer.Start();
             return;
         }
 
-        var token = _thumbRenderCts?.Token ?? CancellationToken.None;
-        double viewTop = ThumbScroll.VerticalOffset - 260;
-        double viewBottom = ThumbScroll.VerticalOffset + ThumbScroll.ViewportHeight + 260;
+        CancellationToken token = _thumbRenderCts?.Token ?? CancellationToken.None;
+        double vOffset = ThumbScroll.VerticalOffset;
+        double vHeight = ThumbScroll.ViewportHeight;
+        double viewTop = vOffset - 260;
+        double viewBottom = vOffset + vHeight + 260;
+        double evictTop = vOffset - OffscreenThumbEvictMargin;
+        double evictBottom = vOffset + vHeight + OffscreenThumbEvictMargin;
         bool sideways = _rotation is 90 or 270;
         int rotation = _rotation;
 
-        var visibleThumbs = new List<(ThumbSlot Slot, double Tw, double Th)>();
+        var visibleThumbs = new List<(ThumbSlot Slot, double Tw, double Th)>(16);
         foreach (var slot in _thumbSlots.Values)
         {
             if (token.IsCancellationRequested) return;
-            if (slot.Rendered || slot.Rendering) continue;
             if (!ThumbContainer.IsAncestorOf(slot.Card)) continue;
 
-            Point pos = slot.Card.TransformToAncestor(ThumbContainer).Transform(new Point(0, 0));
-            if (pos.Y + 180 < viewTop || pos.Y > viewBottom) continue;
+            double posY = slot.Card.TransformToAncestor(ThumbContainer).Transform(new Point(0, 0)).Y;
+            if (posY + 180 < viewTop || posY > viewBottom)
+            {
+                if (slot.Rendered && !slot.Rendering && (posY + 180 < evictTop || posY > evictBottom))
+                {
+                    slot.Image.Source = null;
+                    slot.Rendered = false;
+                }
+                continue;
+            }
+
+            if (slot.Rendered || slot.Rendering) continue;
 
             Size pageSize = GetPageSize(slot.PageNumber);
             double pw = sideways ? pageSize.Height : pageSize.Width;
@@ -2171,8 +2348,17 @@ public partial class MainWindow : Window
 
         if (visibleThumbs.Count == 0) return;
 
-        using var thumbGate = new SemaphoreSlim(Math.Min(2, RenderWorkerCount));
-        var tasks = visibleThumbs.Select(async item =>
+        using var thumbGate = new SemaphoreSlim(Math.Min(2, MaxRenderWorkers));
+        var tasks = new List<Task>(visibleThumbs.Count);
+        for (int i = 0; i < visibleThumbs.Count; i++)
+        {
+            var item = visibleThumbs[i];
+            tasks.Add(RenderSingleThumbAsync(item.Slot, item.Tw, item.Th));
+        }
+
+        await Task.WhenAll(tasks);
+
+        async Task RenderSingleThumbAsync(ThumbSlot slot, double tw, double th)
         {
             try
             {
@@ -2187,20 +2373,20 @@ public partial class MainWindow : Window
                     }
 
                     BitmapSource bmp = await RenderPdfPageBitmapAsync(
-                        item.Slot.PageNumber,
-                        item.Tw,
-                        item.Th,
+                        slot.PageNumber,
+                        tw,
+                        th,
                         rotation,
                         token,
                         useCache: false);
                     if (token.IsCancellationRequested) return;
 
-                    item.Slot.Image.Width = item.Tw;
-                    item.Slot.Image.Height = item.Th;
-                    item.Slot.Image.Source = bmp;
-                    item.Slot.ImageBorder.MinWidth = 0;
-                    item.Slot.ImageBorder.MinHeight = 0;
-                    item.Slot.Rendered = true;
+                    slot.Image.Width = tw;
+                    slot.Image.Height = th;
+                    slot.Image.Source = bmp;
+                    slot.ImageBorder.MinWidth = 0;
+                    slot.ImageBorder.MinHeight = 0;
+                    slot.Rendered = true;
                 }
                 finally
                 {
@@ -2217,14 +2403,12 @@ public partial class MainWindow : Window
             }
             finally
             {
-                item.Slot.Rendering = false;
+                slot.Rendering = false;
             }
-        }).ToList();
-
-        await Task.WhenAll(tasks);
+        }
     }
 
-    private void UpdateActiveHighlights()
+    private void UpdateActiveHighlights(bool forceFullRefresh = false)
     {
         var activeBg = (Brush)Application.Current.Resources["ActiveBg"];
         var activeFg = (Brush)Application.Current.Resources["ActiveFg"];
@@ -2232,21 +2416,49 @@ public partial class MainWindow : Window
         var pageBorder = (Brush)Application.Current.Resources["PageBorderColor"];
         var textMuted = (Brush)Application.Current.Resources["TextMuted"];
 
-        foreach (var slot in _pageSlots.Values)
+        if (forceFullRefresh || _lastHighlightedPage < 0)
         {
-            bool active = slot.PageNumber == _currentPage;
-            slot.Frame.BorderBrush = active ? accent : pageBorder;
+            for (int i = 0; i < _orderedSlots.Count; i++)
+            {
+                PageSlot slot = _orderedSlots[i];
+                slot.Frame.BorderBrush = slot.PageNumber == _currentPage ? accent : pageBorder;
+            }
+
+            foreach (var slot in _thumbSlots.Values)
+            {
+                ApplyThumbActiveStyle(slot, slot.PageNumber == _currentPage, activeBg, activeFg, accent, pageBorder, textMuted);
+            }
+        }
+        else if (_lastHighlightedPage != _currentPage)
+        {
+            if (_pageSlots.TryGetValue(_lastHighlightedPage, out var prevPage))
+                prevPage.Frame.BorderBrush = pageBorder;
+            if (_pageSlots.TryGetValue(_currentPage, out var currPage))
+                currPage.Frame.BorderBrush = accent;
+
+            if (_thumbSlots.TryGetValue(_lastHighlightedPage, out var prevThumb))
+                ApplyThumbActiveStyle(prevThumb, false, activeBg, activeFg, accent, pageBorder, textMuted);
+            if (_thumbSlots.TryGetValue(_currentPage, out var currThumb))
+                ApplyThumbActiveStyle(currThumb, true, activeBg, activeFg, accent, pageBorder, textMuted);
         }
 
-        foreach (var slot in _thumbSlots.Values)
-        {
-            bool active = slot.PageNumber == _currentPage;
-            slot.Card.Background = active ? activeBg : Brushes.Transparent;
-            slot.ImageBorder.BorderBrush = active ? accent : pageBorder;
-            slot.ImageBorder.BorderThickness = active ? new Thickness(2) : new Thickness(1);
-            slot.NumberLabel.Foreground = active ? activeFg : textMuted;
-            slot.NumberLabel.FontWeight = active ? FontWeights.Bold : FontWeights.Normal;
-        }
+        _lastHighlightedPage = _currentPage;
+    }
+
+    private static void ApplyThumbActiveStyle(
+        ThumbSlot slot,
+        bool active,
+        Brush activeBg,
+        Brush activeFg,
+        Brush accent,
+        Brush pageBorder,
+        Brush textMuted)
+    {
+        slot.Card.Background = active ? activeBg : Brushes.Transparent;
+        slot.ImageBorder.BorderBrush = active ? accent : pageBorder;
+        slot.ImageBorder.BorderThickness = active ? BorderThickness2 : BorderThickness1;
+        slot.NumberLabel.Foreground = active ? activeFg : textMuted;
+        slot.NumberLabel.FontWeight = active ? FontWeights.Bold : FontWeights.Normal;
     }
 
     private void SyncToolbarState()
@@ -2280,7 +2492,7 @@ public partial class MainWindow : Window
         BtnFitPage.Foreground = hasDoc && _fitMode == FitMode.FitPage ? activeFg : textMuted;
 
         ZoomPercentText.Text = $"{(int)Math.Round(_zoom * 100)}%";
-        PageInput.Text = hasDoc ? _currentPage.ToString() : "0";
+        PageInput.Text = hasDoc ? _currentPage.ToString(CultureInfo.InvariantCulture) : "0";
         TotalPagesText.Text = $"/ {_pageCount}";
         ThumbHeaderText.Text = hasDoc ? $"Thumbnails  ·  {_pageCount}" : "Thumbnails";
     }
@@ -2291,7 +2503,7 @@ public partial class MainWindow : Window
         _currentPage = pageNum;
         UpdateActiveHighlights();
         SyncToolbarState();
-        if (_thumbSlots.TryGetValue(pageNum, out var thumb))
+        if (_sidebarOpen && _thumbSlots.TryGetValue(pageNum, out var thumb))
         {
             thumb.Card.BringIntoView();
         }
@@ -2300,11 +2512,9 @@ public partial class MainWindow : Window
     private void ScrollToPageWidget(int pageNum)
     {
         if (!_pageSlots.TryGetValue(pageNum, out var slot)) return;
-        if (!PagesContainer.IsAncestorOf(slot.RowPanel)) return;
 
         _programmaticScroll = true;
-        Point pos = slot.RowPanel.TransformToAncestor(PagesContainer).Transform(new Point(0, 0));
-        ViewportScroll.ScrollToVerticalOffset(Math.Max(0, pos.Y));
+        ViewportScroll.ScrollToVerticalOffset(Math.Max(0, slot.TopY));
         Dispatcher.BeginInvoke(DispatcherPriority.Background, () => _programmaticScroll = false);
         _viewportRenderTimer.Start();
     }
@@ -2331,7 +2541,7 @@ public partial class MainWindow : Window
             ScrollToPageWidget(clamped);
         }
 
-        if (_thumbSlots.TryGetValue(clamped, out var thumb))
+        if (_sidebarOpen && _thumbSlots.TryGetValue(clamped, out var thumb))
         {
             thumb.Card.BringIntoView();
         }
@@ -2343,44 +2553,30 @@ public partial class MainWindow : Window
         if (int.TryParse(PageInput.Text.Trim(), out int num))
             JumpToPage(num);
         else
-            PageInput.Text = _currentPage.ToString();
+            PageInput.Text = _currentPage.ToString(CultureInfo.InvariantCulture);
     }
 
     private void ApplyTheme(bool dark)
     {
         _darkMode = dark;
+        ThemePalette p = dark ? DarkPalette : LightPalette;
         var res = Application.Current.Resources;
-        if (dark)
-        {
-            res["CanvasBg"] = new SolidColorBrush(Color.FromRgb(20, 23, 28));
-            res["SurfaceBg"] = new SolidColorBrush(Color.FromRgb(27, 31, 38));
-            res["CardBg"] = new SolidColorBrush(Color.FromRgb(27, 31, 38));
-            res["InputBg"] = new SolidColorBrush(Color.FromRgb(20, 23, 28));
-            res["BorderBrushColor"] = new SolidColorBrush(Color.FromRgb(42, 49, 61));
-            res["PageBorderColor"] = new SolidColorBrush(Color.FromRgb(51, 65, 85));
-            res["TextPrimary"] = new SolidColorBrush(Color.FromRgb(241, 245, 249));
-            res["TextMuted"] = new SolidColorBrush(Color.FromRgb(148, 163, 184));
-            res["HoverBg"] = new SolidColorBrush(Color.FromRgb(38, 45, 56));
-            res["ActiveBg"] = new SolidColorBrush(Color.FromRgb(30, 58, 95));
-            res["ActiveFg"] = new SolidColorBrush(Color.FromRgb(147, 197, 253));
-            ThemeIconPath.Data = Geometry.Parse("M12,3 V5 M12,19 V21 M3,12 H5 M19,12 H21 M5.6,5.6 L7,7 M17,17 L18.4,18.4 M5.6,18.4 L7,17 M17,7 L18.4,5.6 M16,12 A4,4 0 1 1 8,12 A4,4 0 1 1 16,12");
-        }
-        else
-        {
-            res["CanvasBg"] = new SolidColorBrush(Color.FromRgb(234, 238, 242));
-            res["SurfaceBg"] = new SolidColorBrush(Color.FromRgb(248, 250, 252));
-            res["CardBg"] = new SolidColorBrush(Color.FromRgb(255, 255, 255));
-            res["InputBg"] = new SolidColorBrush(Color.FromRgb(255, 255, 255));
-            res["BorderBrushColor"] = new SolidColorBrush(Color.FromRgb(226, 232, 240));
-            res["PageBorderColor"] = new SolidColorBrush(Color.FromRgb(203, 213, 225));
-            res["TextPrimary"] = new SolidColorBrush(Color.FromRgb(15, 23, 42));
-            res["TextMuted"] = new SolidColorBrush(Color.FromRgb(100, 116, 139));
-            res["HoverBg"] = new SolidColorBrush(Color.FromRgb(226, 232, 240));
-            res["ActiveBg"] = new SolidColorBrush(Color.FromRgb(219, 234, 254));
-            res["ActiveFg"] = new SolidColorBrush(Color.FromRgb(29, 78, 216));
-            ThemeIconPath.Data = Geometry.Parse("M21,12.8 A9,9 0 1 1 11.2,3 A7,7 0 0 0 21,12.8 Z");
-        }
-        UpdateActiveHighlights();
+
+        res["CanvasBg"] = p.CanvasBg;
+        res["SurfaceBg"] = p.SurfaceBg;
+        res["CardBg"] = p.CardBg;
+        res["InputBg"] = p.InputBg;
+        res["BorderBrushColor"] = p.BorderBrushColor;
+        res["PageBorderColor"] = p.PageBorderColor;
+        res["TextPrimary"] = p.TextPrimary;
+        res["TextMuted"] = p.TextMuted;
+        res["HoverBg"] = p.HoverBg;
+        res["ActiveBg"] = p.ActiveBg;
+        res["ActiveFg"] = p.ActiveFg;
+        ThemeIconPath.Data = dark ? SunIconGeometry : MoonIconGeometry;
+
+        NativeWinApi.SetWindowDarkTitleBar(_hwnd, dark);
+        UpdateActiveHighlights(forceFullRefresh: true);
         SyncToolbarState();
     }
 
@@ -2403,13 +2599,26 @@ public partial class MainWindow : Window
     {
         _sidebarOpen = !_sidebarOpen;
         SidebarPanel.Visibility = _sidebarOpen ? Visibility.Visible : Visibility.Collapsed;
-        SidebarColumn.Width = _sidebarOpen ? new GridLength(228) : new GridLength(0);
+        SidebarColumn.Width = _sidebarOpen ? SidebarOpenWidth : ZeroGridLength;
         SavePreferences();
         SyncToolbarState();
-        if (_sidebarOpen && _pdfDoc != null)
-            _thumbRenderTimer.Start();
-        if (_pdfDoc != null && _fitMode != FitMode.Custom)
-            _resizeTimer.Start();
+
+        if (_pdfDoc != null)
+        {
+            if (_sidebarOpen)
+            {
+                if (!_thumbnailsBuilt) RebuildThumbnails();
+                else _thumbRenderTimer.Start();
+            }
+            else
+            {
+                ReleaseThumbnailBitmaps();
+                NativeWinApi.TrimWorkingSet();
+            }
+
+            if (_fitMode != FitMode.Custom)
+                _resizeTimer.Start();
+        }
     }
 
     private void BtnPrev_Click(object sender, RoutedEventArgs e)
@@ -2439,7 +2648,16 @@ public partial class MainWindow : Window
     private void BtnZoomIn_Click(object sender, RoutedEventArgs e)
     {
         _fitMode = FitMode.Custom;
-        _zoom = ZoomPresets.FirstOrDefault(z => z > _zoom + 0.02, MaxZoom);
+        double next = MaxZoom;
+        for (int i = 0; i < ZoomPresets.Length; i++)
+        {
+            if (ZoomPresets[i] > _zoom + 0.02)
+            {
+                next = ZoomPresets[i];
+                break;
+            }
+        }
+        _zoom = next;
         SavePreferences();
         RebuildViewportPages(_currentPage);
     }
@@ -2447,7 +2665,16 @@ public partial class MainWindow : Window
     private void BtnZoomOut_Click(object sender, RoutedEventArgs e)
     {
         _fitMode = FitMode.Custom;
-        _zoom = ZoomPresets.Reverse().FirstOrDefault(z => z < _zoom - 0.02, MinZoom);
+        double prev = MinZoom;
+        for (int i = ZoomPresets.Length - 1; i >= 0; i--)
+        {
+            if (ZoomPresets[i] < _zoom - 0.02)
+            {
+                prev = ZoomPresets[i];
+                break;
+            }
+        }
+        _zoom = prev;
         SavePreferences();
         RebuildViewportPages(_currentPage);
     }
@@ -2481,19 +2708,19 @@ public partial class MainWindow : Window
         menu.Items.Add(fitP);
         menu.Items.Add(new Separator());
 
-        foreach (double preset in ZoomPresets)
+        for (int i = 0; i < ZoomPresets.Length; i++)
         {
+            double preset = ZoomPresets[i];
             int pct = (int)Math.Round(preset * 100);
             var item = new MenuItem
             {
                 Header = pct == 100 ? "100% (Actual Size)" : $"{pct}%",
                 IsChecked = _fitMode == FitMode.Custom && Math.Abs(_zoom - preset) < 0.01,
             };
-            double captured = preset;
             item.Click += (_, _) =>
             {
                 _fitMode = FitMode.Custom;
-                _zoom = captured;
+                _zoom = preset;
                 SavePreferences();
                 RebuildViewportPages(_currentPage);
             };
@@ -2524,18 +2751,11 @@ public partial class MainWindow : Window
     private void BtnLayoutMenu_Click(object sender, RoutedEventArgs e)
     {
         var menu = new ContextMenu();
-        var options = new (PageLayoutMode Mode, string Label)[]
+        for (int i = 0; i < LayoutMenuOptions.Length; i++)
         {
-            (PageLayoutMode.Continuous, "Continuous Scroll"),
-            (PageLayoutMode.Single, "Single Page"),
-            (PageLayoutMode.Facing, "Two-Page Facing"),
-            (PageLayoutMode.Book, "Book Cover Spread"),
-        };
-
-        foreach (var opt in options)
-        {
+            var opt = LayoutMenuOptions[i];
             var item = new MenuItem { Header = opt.Label, IsChecked = _layoutMode == opt.Mode };
-            var captured = opt.Mode;
+            PageLayoutMode captured = opt.Mode;
             item.Click += (_, _) =>
             {
                 _layoutMode = captured;
@@ -2603,7 +2823,7 @@ public partial class MainWindow : Window
         RedrawAllPageOverlays();
     }
 
-    private async void BtnPrint_Click(object sender, RoutedEventArgs e)
+    private void BtnPrint_Click(object sender, RoutedEventArgs e)
     {
         if (_pdfDoc == null || _pageCount <= 0) return;
 
@@ -2616,7 +2836,7 @@ public partial class MainWindow : Window
         };
         if (dlg.ShowDialog() != true) return;
 
-        List<int> pages;
+        int[] pages;
         if (dlg.PageRangeSelection == PageRangeSelection.CurrentPage)
         {
             pages = [_currentPage];
@@ -2625,46 +2845,31 @@ public partial class MainWindow : Window
         {
             int from = Math.Clamp(dlg.PageRange.PageFrom, 1, _pageCount);
             int to = Math.Clamp(dlg.PageRange.PageTo, 1, _pageCount);
-            pages = Enumerable.Range(Math.Min(from, to), Math.Abs(to - from) + 1).ToList();
+            int lo = Math.Min(from, to);
+            int hi = Math.Max(from, to);
+            pages = new int[hi - lo + 1];
+            for (int i = 0; i < pages.Length; i++) pages[i] = lo + i;
         }
         else
         {
-            pages = Enumerable.Range(1, _pageCount).ToList();
+            pages = new int[_pageCount];
+            for (int i = 0; i < _pageCount; i++) pages[i] = i + 1;
         }
 
         try
         {
-            double printW = dlg.PrintableAreaWidth;
-            double printH = dlg.PrintableAreaHeight;
-            var fixedDoc = new FixedDocument();
-            fixedDoc.DocumentPaginator.PageSize = new Size(printW, printH);
+            int rotation = _rotation;
+            var paginator = new PdfPrintPaginator(
+                pages,
+                new Size(dlg.PrintableAreaWidth, dlg.PrintableAreaHeight),
+                (pNum, targetW, targetH) => RenderPdfPageBitmapAsync(pNum, targetW, targetH, rotation).GetAwaiter().GetResult());
 
-            foreach (int pNum in pages)
-            {
-                BitmapSource bmp = await RenderPdfPageBitmapAsync(pNum, printW * 2.5, printH * 2.5, _rotation);
-                var fixedPage = new FixedPage { Width = printW, Height = printH, Background = Brushes.White };
-                var img = new Image
-                {
-                    Source = bmp,
-                    Width = printW,
-                    Height = printH,
-                    Stretch = Stretch.Uniform,
-                };
-                fixedPage.Children.Add(img);
-                fixedPage.Measure(new Size(printW, printH));
-                fixedPage.Arrange(new Rect(new Point(0, 0), new Size(printW, printH)));
-                fixedPage.UpdateLayout();
-
-                var content = new PageContent();
-                ((IAddChild)content).AddChild(fixedPage);
-                fixedDoc.Pages.Add(content);
-            }
-
-            dlg.PrintDocument(fixedDoc.DocumentPaginator, string.IsNullOrEmpty(_fileName) ? "Just a PDF Reader" : _fileName);
+            dlg.PrintDocument(paginator, string.IsNullOrEmpty(_fileName) ? AppTitle : _fileName);
+            NativeWinApi.TrimWorkingSet();
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, $"Print failed:\n{ex.Message}", "Just a PDF Reader", MessageBoxButton.OK, MessageBoxImage.Error);
+            ShowError($"Print failed:\n{ex.Message}");
         }
     }
 
@@ -2699,7 +2904,7 @@ public partial class MainWindow : Window
             if ((scrollingDown && atBottom) || (scrollingUp && atTop))
             {
                 e.Handled = true;
-                long now = Environment.TickCount64;
+                ulong now = NativeWinApi.GetTickCount64();
                 if (now - _lastWheelTurnMs < 180) return;
                 _lastWheelTurnMs = now;
 
@@ -2717,32 +2922,49 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>
+    /// O(log N) binary search over precomputed TopY positions (zero visual-tree TransformToAncestor walks).
+    /// </summary>
     private void ViewportScroll_ScrollChanged(object sender, ScrollChangedEventArgs e)
     {
         _viewportRenderTimer.Start();
-        if (_pdfDoc == null || _layoutMode != PageLayoutMode.Continuous || _programmaticScroll) return;
+        if (_pdfDoc == null || _layoutMode != PageLayoutMode.Continuous || _programmaticScroll || _orderedSlots.Count == 0)
+            return;
 
         double anchor = ViewportScroll.VerticalOffset + Math.Min(180, ViewportScroll.ViewportHeight * 0.28);
-        int closest = _currentPage;
-        double bestDist = double.MaxValue;
+        int lo = 0;
+        int hi = _orderedSlots.Count - 1;
+        int bestIdx = 0;
 
-        foreach (var slot in _pageSlots.Values)
+        while (lo <= hi)
         {
-            if (!PagesContainer.IsAncestorOf(slot.RowPanel)) continue;
-            Point pos = slot.RowPanel.TransformToAncestor(PagesContainer).Transform(new Point(0, 0));
-            double top = pos.Y;
-            double bot = top + slot.LogicalHeight;
-            if (top <= anchor && bot >= anchor)
+            int mid = lo + ((hi - lo) >> 1);
+            PageSlot slot = _orderedSlots[mid];
+            if (anchor < slot.TopY)
             {
-                closest = slot.PageNumber;
+                bestIdx = mid;
+                hi = mid - 1;
+            }
+            else if (anchor > slot.TopY + slot.LogicalHeight)
+            {
+                bestIdx = mid;
+                lo = mid + 1;
+            }
+            else
+            {
+                bestIdx = mid;
                 break;
             }
-            double dist = Math.Min(Math.Abs(top - anchor), Math.Abs(bot - anchor));
-            if (dist < bestDist)
-            {
-                bestDist = dist;
-                closest = slot.PageNumber;
-            }
+        }
+
+        int closest = _orderedSlots[bestIdx].PageNumber;
+        if (bestIdx > 0)
+        {
+            PageSlot cur = _orderedSlots[bestIdx];
+            PageSlot prev = _orderedSlots[bestIdx - 1];
+            double curDist = Math.Min(Math.Abs(cur.TopY - anchor), Math.Abs(cur.TopY + cur.LogicalHeight - anchor));
+            double prevDist = Math.Min(Math.Abs(prev.TopY - anchor), Math.Abs(prev.TopY + prev.LogicalHeight - anchor));
+            if (prevDist < curDist) closest = prev.PageNumber;
         }
 
         if (closest != _currentPage) SetActivePageOnly(closest);
@@ -2778,8 +3000,8 @@ public partial class MainWindow : Window
                 ToolbarRow2.Height = new GridLength(42);
                 ToolbarRowDivider.Visibility = Visibility.Visible;
 
-                ToolbarColLeft.Width = new GridLength(1, GridUnitType.Star);
-                ToolbarColCenter.Width = new GridLength(0);
+                ToolbarColLeft.Width = StarGridLength;
+                ToolbarColCenter.Width = ZeroGridLength;
                 ToolbarColRight.Width = GridLength.Auto;
 
                 Grid.SetRow(ToolbarZoneLeft, 0);
@@ -2799,12 +3021,12 @@ public partial class MainWindow : Window
             else
             {
                 ToolbarRow1.Height = new GridLength(48);
-                ToolbarRow2.Height = new GridLength(0);
+                ToolbarRow2.Height = ZeroGridLength;
                 ToolbarRowDivider.Visibility = Visibility.Collapsed;
 
-                ToolbarColLeft.Width = new GridLength(1, GridUnitType.Star);
+                ToolbarColLeft.Width = StarGridLength;
                 ToolbarColCenter.Width = GridLength.Auto;
-                ToolbarColRight.Width = new GridLength(1, GridUnitType.Star);
+                ToolbarColRight.Width = StarGridLength;
 
                 Grid.SetRow(ToolbarZoneLeft, 0);
                 Grid.SetColumn(ToolbarZoneLeft, 0);
@@ -2830,30 +3052,28 @@ public partial class MainWindow : Window
         }
     }
 
+    private static string? FindFirstPdfPath(DragEventArgs e)
+    {
+        if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return null;
+        if (e.Data.GetData(DataFormats.FileDrop) is not string[] files) return null;
+        for (int i = 0; i < files.Length; i++)
+        {
+            if (files[i].EndsWith(".pdf", StringComparison.OrdinalIgnoreCase))
+                return files[i];
+        }
+        return null;
+    }
+
     private void Window_DragOver(object sender, DragEventArgs e)
     {
-        if (e.Data.GetDataPresent(DataFormats.FileDrop))
-        {
-            var files = (string[]?)e.Data.GetData(DataFormats.FileDrop);
-            if (files?.Any(f => f.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)) == true)
-            {
-                e.Effects = DragDropEffects.Copy;
-                e.Handled = true;
-                return;
-            }
-        }
-        e.Effects = DragDropEffects.None;
+        e.Effects = FindFirstPdfPath(e) != null ? DragDropEffects.Copy : DragDropEffects.None;
         e.Handled = true;
     }
 
     private async void Window_Drop(object sender, DragEventArgs e)
     {
-        if (e.Data.GetDataPresent(DataFormats.FileDrop))
-        {
-            var files = (string[]?)e.Data.GetData(DataFormats.FileDrop);
-            string? pdf = files?.FirstOrDefault(f => f.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase));
-            if (pdf != null) await OpenPdfAsync(pdf);
-        }
+        string? pdf = FindFirstPdfPath(e);
+        if (pdf != null) await OpenPdfAsync(pdf);
     }
 
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)

@@ -1,20 +1,21 @@
 <Application x:Class="JustAPDFReader.App"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:po="http://schemas.microsoft.com/winfx/2006/xaml/presentation/options">
     <Application.Resources>
-        <SolidColorBrush x:Key="CanvasBg" Color="#EAEEF2"/>
-        <SolidColorBrush x:Key="SurfaceBg" Color="#F8FAFC"/>
-        <SolidColorBrush x:Key="CardBg" Color="#FFFFFF"/>
-        <SolidColorBrush x:Key="InputBg" Color="#FFFFFF"/>
-        <SolidColorBrush x:Key="BorderBrushColor" Color="#E2E8F0"/>
-        <SolidColorBrush x:Key="PageBorderColor" Color="#CBD5E1"/>
-        <SolidColorBrush x:Key="TextPrimary" Color="#0F172A"/>
-        <SolidColorBrush x:Key="TextMuted" Color="#64748B"/>
-        <SolidColorBrush x:Key="HoverBg" Color="#E2E8F0"/>
-        <SolidColorBrush x:Key="ActiveBg" Color="#DBEAFE"/>
-        <SolidColorBrush x:Key="ActiveFg" Color="#1D4ED8"/>
-        <SolidColorBrush x:Key="AccentBrush" Color="#2563EB"/>
-        <SolidColorBrush x:Key="AccentHoverBrush" Color="#1D4ED8"/>
+        <SolidColorBrush x:Key="CanvasBg" Color="#EAEEF2" po:Freeze="True"/>
+        <SolidColorBrush x:Key="SurfaceBg" Color="#F8FAFC" po:Freeze="True"/>
+        <SolidColorBrush x:Key="CardBg" Color="#FFFFFF" po:Freeze="True"/>
+        <SolidColorBrush x:Key="InputBg" Color="#FFFFFF" po:Freeze="True"/>
+        <SolidColorBrush x:Key="BorderBrushColor" Color="#E2E8F0" po:Freeze="True"/>
+        <SolidColorBrush x:Key="PageBorderColor" Color="#CBD5E1" po:Freeze="True"/>
+        <SolidColorBrush x:Key="TextPrimary" Color="#0F172A" po:Freeze="True"/>
+        <SolidColorBrush x:Key="TextMuted" Color="#64748B" po:Freeze="True"/>
+        <SolidColorBrush x:Key="HoverBg" Color="#E2E8F0" po:Freeze="True"/>
+        <SolidColorBrush x:Key="ActiveBg" Color="#DBEAFE" po:Freeze="True"/>
+        <SolidColorBrush x:Key="ActiveFg" Color="#1D4ED8" po:Freeze="True"/>
+        <SolidColorBrush x:Key="AccentBrush" Color="#2563EB" po:Freeze="True"/>
+        <SolidColorBrush x:Key="AccentHoverBrush" Color="#1D4ED8" po:Freeze="True"/>
 
         <!-- Modern flat icon button -->
         <Style x:Key="ToolbarIconBtn" TargetType="Button">

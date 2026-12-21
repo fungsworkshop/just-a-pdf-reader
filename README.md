@@ -16,25 +16,26 @@ A fast-startup, lightweight native Windows PDF reader built with C# / .NET 8 WPF
 ### Why Just a PDF Reader?
 Built natively for Windows on WPF and Windows' built-in `Windows.Data.Pdf` DirectWrite engine — no Chromium/Electron runtime, no cloud accounts, no upsell popups, and no background updater services.
 
-- **Instant Startup & Smooth Multi-Threaded Rendering**
-  - Opens in **~0.25 seconds** with a 2–3 worker parallel page renderer, LRU bitmap cache, and adjacent-page prefetching.
-  - Native `Windows.Data.Pdf` DirectWrite rendering with full **Simplified & Traditional Chinese (CJK)** font support out of the box.
+- **Instant Startup & Low CPU / RAM Footprint**
+  - Opens in **~0.25 seconds** using native `Windows.Data.Pdf` DirectWrite rendering with full **Simplified & Traditional Chinese (CJK)** support out of the box.
+  - Direct **WinAPI** integration (`advapi32`, `kernel32`, `user32`, `dwmapi`) for Registry preferences, per-monitor DPI, clipboard text copy, native dark title bar, EcoQoS efficiency mode when minimized, and automatic working-set trimming.
+  - Byte-budgeted (64 MB) LRU page cache with automatic off-screen page & thumbnail bitmap eviction, lightweight `DrawingContext` overlays, O(log N) scroll tracking, and low-RAM Workstation GC.
 
-- **Text Search, Selection & Highlighting**
-  - Background `PdfPig` text indexing powers fast top-bar **Find** (`Ctrl+F`) with live match counter and Previous/Next highlights.
-  - I-beam cursor text & table selection (double-click word, triple-click line, `Alt`+drag table column) with `Ctrl+C` copy.
+- **Lazy On-Demand Text Search, Selection & Highlighting**
+  - Text extraction (`PdfPig`) is completely lazy-loaded only when you interact with page text or press **Find** (`Ctrl+F`) — keeping pure reading overhead at zero.
+  - Per-page on-demand text indexing with compact structs powers instant I-beam cursor text & table selection (double-click word, triple-click line, `Alt`+drag table column) with `Ctrl+C` copy.
   - Right-click page menu: **Copy**, **Highlight Selection**, **Remove / Clear Highlights**, **Copy Whole Page Screenshot**, **Save Whole Page Screenshot (PNG)**, and **Save Whole File Screenshots** (exports every page as separate PNGs to a folder).
 
 - **Flexible Reading & Page Layouts**
   - Four page layouts: **Continuous Scroll**, **Single Page**, **Two-Page Facing**, and **Book Cover Spread** (with mouse-wheel page turning in Single & Two-Page modes).
   - **Zoom (`25%–400%`)**, preset menu, centered `Ctrl` + Mouse Wheel zoom, **Auto Fit Width (`Ctrl+0`)**, **Auto Fit Page (`Ctrl+9`)**, and **90° Rotation** (`R` / `Shift+R`).
-  - Collapsible left **Thumbnail Sidebar** (`Ctrl+B`) with lazy rendering, direct **Jump to Page** (`Ctrl+G`), and **Light / Dark Theme** toggle.
+  - Collapsible left **Thumbnail Sidebar** (`Ctrl+B`) that builds lazily only when open and frees bitmaps when closed, direct **Jump to Page** (`Ctrl+G`), and **Light / Dark Theme** toggle with native Windows dark titlebar.
   - Responsive toolbar that automatically wraps cleanly into two rows below `960px` width.
 
-- **Password-Protected PDFs & Native Printing**
-  - Themed password unlock dialog with reveal toggle and full text search/copy after unlock.
-  - Native Windows **Print Dialog** (`Ctrl+P`) supporting all pages, current page, or custom page ranges.
-  - Auto-saved preferences (zoom/fit mode, page layout, theme, sidebar state) stored in Windows Registry (`HKCU\Software\JustAPDFReader`), with zero network traffic.
+- **Password-Protected PDFs & Streaming Native Printing**
+  - Lightweight raw-trailer encryption probe and themed password unlock dialog with reveal toggle and full text search/copy after unlock.
+  - Streaming Windows **Print Dialog** (`Ctrl+P`) rendering one page at a time (all pages, current page, or custom page ranges) to keep print memory low.
+  - Auto-saved preferences (zoom/fit mode, page layout, theme, sidebar state) stored via WinAPI in Windows Registry (`HKCU\Software\JustAPDFReader`), with zero network traffic.
 
 ## Keyboard Shortcuts
 
