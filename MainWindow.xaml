@@ -19,7 +19,6 @@
     <Grid>
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
 
@@ -93,7 +92,7 @@
 
                         <Border Width="1" Height="16" Background="{DynamicResource BorderBrushColor}" Margin="6,0"/>
 
-                        <Button x:Name="BtnOpen" Style="{StaticResource ToolbarTextBtn}" ToolTip="Open PDF in New Tab (Ctrl+O / Ctrl+T)" Click="BtnOpen_Click">
+                        <Button x:Name="BtnOpen" Style="{StaticResource ToolbarTextBtn}" ToolTip="Open PDF (Ctrl+O)" Click="BtnOpen_Click">
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                 <Viewbox Width="15" Height="15" Margin="0,0,5,0">
                                     <Canvas Width="24" Height="24">
@@ -346,49 +345,8 @@
             </Grid>
         </Border>
 
-        <!-- Multi-Tab Strip (shown when 1+ PDFs are open) -->
-        <Border x:Name="TabBar"
-                Grid.Row="1"
-                Height="34"
-                Visibility="Collapsed"
-                Background="{DynamicResource CanvasBg}"
-                BorderBrush="{DynamicResource BorderBrushColor}"
-                BorderThickness="0,0,0,1"
-                Padding="8,4,8,0">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                </Grid.ColumnDefinitions>
-
-                <ScrollViewer x:Name="TabsScroll"
-                              Grid.Column="0"
-                              HorizontalScrollBarVisibility="Hidden"
-                              VerticalScrollBarVisibility="Disabled"
-                              PreviewMouseWheel="TabsScroll_PreviewMouseWheel">
-                    <StackPanel x:Name="TabsContainer" Orientation="Horizontal" VerticalAlignment="Bottom"/>
-                </ScrollViewer>
-
-                <Button x:Name="BtnNewTab"
-                        Grid.Column="1"
-                        Style="{StaticResource MiniIconBtn}"
-                        Width="26"
-                        Height="26"
-                        Margin="4,0,0,4"
-                        VerticalAlignment="Bottom"
-                        ToolTip="Open PDF in New Tab (Ctrl+T)"
-                        Click="BtnOpen_Click">
-                    <Viewbox Width="13" Height="13">
-                        <Canvas Width="24" Height="24">
-                            <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="2.2" StrokeStartLineCap="Round" Data="M12,5 V19 M5,12 H19"/>
-                        </Canvas>
-                    </Viewbox>
-                </Button>
-            </Grid>
-        </Border>
-
         <!-- Main Split Workspace -->
-        <Grid Grid.Row="2">
+        <Grid Grid.Row="1">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition x:Name="SidebarColumn" Width="228"/>
                 <ColumnDefinition Width="*"/>
