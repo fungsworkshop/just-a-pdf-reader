@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace JustAPDFReader;
@@ -22,6 +23,15 @@ internal static unsafe partial class NativeWinApi
 
     private const int DwmwaUseImmersiveDarkMode = 20;
 
+    private const int ErrorAlreadyExists = 183;
+    private const int SwRestore = 9;
+    private const uint AsfwAny = unchecked((uint)-1);
+    private const string SingleInstanceMutexName = @"Local\JustAPDFReader.SingleInstance";
+    private const string IpcWindowPropName = "JustAPDFReader_IPC_Window";
+
+    public const int WmCopyData = 0x004A;
+    private static readonly nint CopyDataOpenFilesTag = 0x4A504446; // "JPDF"
+
     public const uint MbOk = 0x00000000;
     public const uint MbIconError = 0x00000010;
     public const uint MbIconWarning = 0x00000030;
@@ -32,6 +42,14 @@ internal static unsafe partial class NativeWinApi
         public uint Version;
         public uint ControlMask;
         public uint StateMask;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct CopyDataStruct
+    {
+        public nint dwData;
+        public int cbData;
+        public void* lpData;
     }
 
     // ---- Registry (advapi32.dll) ----
@@ -121,6 +139,13 @@ internal static unsafe partial class NativeWinApi
     [LibraryImport("kernel32.dll")]
     private static partial nint GlobalFree(nint hMem);
 
+    [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    private static partial nint CreateMutexW(nint lpMutexAttributes, [MarshalAs(UnmanagedType.Bool)] bool bInitialOwner, string lpName);
+
+    [LibraryImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool CloseHandle(nint hObject);
+
     // ---- Window / DPI / Clipboard / MessageBox (user32.dll) ----
 
     [LibraryImport("user32.dll")]
@@ -143,6 +168,39 @@ internal static unsafe partial class NativeWinApi
 
     [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
     private static partial int MessageBoxW(nint hWnd, string lpText, string lpCaption, uint uType);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool EnumWindows(delegate* unmanaged[Stdcall]<nint, nint, int> lpEnumFunc, nint lParam);
+
+    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial nint GetPropW(nint hWnd, string lpString);
+
+    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetPropW(nint hWnd, string lpString, nint hData);
+
+    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial nint RemovePropW(nint hWnd, string lpString);
+
+    [LibraryImport("user32.dll")]
+    private static partial nint SendMessageW(nint hWnd, uint msg, nint wParam, nint lParam);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetForegroundWindow(nint hWnd);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool ShowWindow(nint hWnd, int nCmdShow);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool IsIconic(nint hWnd);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool AllowSetForegroundWindow(uint dwProcessId);
 
     // ---- DWM Dark Titlebar (dwmapi.dll) ----
 
@@ -355,5 +413,120 @@ internal static unsafe partial class NativeWinApi
     public static void ShowMessageBox(nint ownerHwnd, string text, string caption, uint flags)
     {
         MessageBoxW(ownerHwnd, text, caption, flags);
+    }
+
+    // ---- Single-Instance IPC Helpers ----
+
+    public static bool TryAcquireSingleInstance(out nint mutexHandle)
+    {
+        mutexHandle = CreateMutexW(0, true, SingleInstanceMutexName);
+        if (mutexHandle == 0)
+            return true; // Fail open so the app can still start
+
+        int err = Marshal.GetLastPInvokeError();
+        if (err == ErrorAlreadyExists)
+        {
+            CloseHandle(mutexHandle);
+            mutexHandle = 0;
+            return false;
+        }
+        return true;
+    }
+
+    public static void ReleaseSingleInstanceMutex(ref nint mutexHandle)
+    {
+        if (mutexHandle != 0)
+        {
+            CloseHandle(mutexHandle);
+            mutexHandle = 0;
+        }
+    }
+
+    public static void RegisterIpcWindow(nint hwnd)
+    {
+        if (hwnd != 0) SetPropW(hwnd, IpcWindowPropName, 1);
+    }
+
+    public static void UnregisterIpcWindow(nint hwnd)
+    {
+        if (hwnd != 0) RemovePropW(hwnd, IpcWindowPropName);
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static int FindIpcWindowCallback(nint hwnd, nint lParam)
+    {
+        if (GetPropW(hwnd, IpcWindowPropName) != 0)
+        {
+            *(nint*)lParam = hwnd;
+            return 0; // Stop enumerating
+        }
+        return 1;
+    }
+
+    private static nint FindExistingIpcWindow()
+    {
+        nint found = 0;
+        EnumWindows(&FindIpcWindowCallback, (nint)(&found));
+        return found;
+    }
+
+    public static bool TryForwardFilesToExistingInstance(IReadOnlyList<string> files)
+    {
+        nint targetHwnd = 0;
+        for (int attempt = 0; attempt < 20; attempt++)
+        {
+            targetHwnd = FindExistingIpcWindow();
+            if (targetHwnd != 0) break;
+            Thread.Sleep(50);
+        }
+
+        if (targetHwnd == 0)
+            return false;
+
+        try { AllowSetForegroundWindow(AsfwAny); } catch { }
+
+        string payload = files.Count > 0 ? string.Join('\n', files) : string.Empty;
+        fixed (char* ptr = payload)
+        {
+            var cds = new CopyDataStruct
+            {
+                dwData = CopyDataOpenFilesTag,
+                cbData = (payload.Length + 1) * sizeof(char),
+                lpData = ptr,
+            };
+            SendMessageW(targetHwnd, WmCopyData, 0, (nint)(&cds));
+        }
+
+        RestoreAndFocusWindow(targetHwnd);
+        return true;
+    }
+
+    public static bool TryReadCopyDataFiles(nint lParam, out string[] files)
+    {
+        files = [];
+        if (lParam == 0) return false;
+
+        var cds = *(CopyDataStruct*)lParam;
+        if (cds.dwData != CopyDataOpenFilesTag)
+            return false;
+
+        if (cds.lpData != null && cds.cbData >= sizeof(char))
+        {
+            int chars = cds.cbData / sizeof(char);
+            while (chars > 0 && ((char*)cds.lpData)[chars - 1] == '\0') chars--;
+            if (chars > 0)
+            {
+                string raw = new((char*)cds.lpData, 0, chars);
+                files = raw.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            }
+        }
+        return true;
+    }
+
+    public static void RestoreAndFocusWindow(nint hwnd)
+    {
+        if (hwnd == 0) return;
+        if (IsIconic(hwnd)) ShowWindow(hwnd, SwRestore);
+        SetForegroundWindow(hwnd);
     }
 }

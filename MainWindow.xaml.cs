@@ -42,13 +42,14 @@ public partial class MainWindow : Window
     private const int HrErrorWrongPassword = unchecked((int)0x8007052B);   // ERROR_WRONG_PASSWORD (1323)
     private const int HrErrorInvalidPassword = unchecked((int)0x80070056); // ERROR_INVALID_PASSWORD (86)
 
-    // Bounded page render cache (both entry count and byte budget)
-    private const int MaxCachedPages = 12;
-    private const long MaxCachedPageBytes = 64L * 1024 * 1024;
-    private const double MaxViewportRenderDimension = 3072.0;
-    private const double OffscreenPageEvictMargin = 1600.0;
-    private const double OffscreenThumbEvictMargin = 1200.0;
-    private static readonly int MaxRenderWorkers = Math.Clamp(Environment.ProcessorCount / 2, 1, 2);
+    // Tightly bounded page render cache (both entry count and byte budget)
+    private const int MaxCachedPages = 6;
+    private const long MaxCachedPageBytes = 24L * 1024 * 1024;
+    private const double MaxViewportRenderDimension = 2560.0;
+    private const double ViewportPreloadMargin = 450.0;
+    private const double OffscreenPageEvictMargin = 900.0;
+    private const double OffscreenThumbEvictMargin = 600.0;
+    private const int MaxRenderWorkers = 1; // Single PdfDocument per active tab; zero for inactive tabs
 
     private static readonly double[] ZoomPresets = [0.25, 0.50, 0.75, 1.00, 1.25, 1.50, 2.00, 3.00, 4.00];
     private static readonly (PageLayoutMode Mode, string Label)[] LayoutMenuOptions =
@@ -63,6 +64,13 @@ public partial class MainWindow : Window
     private static readonly FontFamily ConsolasFont = new("Consolas");
     private static readonly Thickness BorderThickness1 = new(1);
     private static readonly Thickness BorderThickness2 = new(2);
+    private static readonly Thickness TabActiveBorderThickness = new(1, 2, 1, 0);
+    private static readonly Thickness TabInactiveBorderThickness = new(1, 1, 1, 0);
+    private static readonly Thickness TabItemPadding = new(10, 0, 5, 0);
+    private static readonly Thickness TabItemMargin = new(0, 0, 4, 0);
+    private static readonly Thickness TabLockMargin = new(0, 0, 5, 0);
+    private static readonly Thickness TabCloseMargin = new(6, 0, 0, 0);
+    private static readonly CornerRadius TabCornerRadius = new(6, 6, 0, 0);
     private static readonly Thickness PageFrameMargin = new(10, 0, 10, 0);
     private static readonly Thickness ContinuousRowMargin = new(0, 0, 0, 20);
     private static readonly Thickness ZeroThickness = new(0);
@@ -82,6 +90,10 @@ public partial class MainWindow : Window
         "M12,3 V5 M12,19 V21 M3,12 H5 M19,12 H21 M5.6,5.6 L7,7 M17,17 L18.4,18.4 M5.6,18.4 L7,17 M17,7 L18.4,5.6 M16,12 A4,4 0 1 1 8,12 A4,4 0 1 1 16,12");
     private static readonly Geometry MoonIconGeometry = CreateFrozenGeometry(
         "M21,12.8 A9,9 0 1 1 11.2,3 A7,7 0 0 0 21,12.8 Z");
+    private static readonly Geometry TabLockIconGeometry = CreateFrozenGeometry(
+        "M7,11 V7 A5,5 0 0 1 17,7 V11 M5,11 H19 A2,2 0 0 1 21,13 V19 A2,2 0 0 1 19,21 H5 A2,2 0 0 1 3,19 V13 A2,2 0 0 1 5,11 Z");
+    private static readonly Geometry TabCloseIconGeometry = CreateFrozenGeometry(
+        "M6,6 L18,18 M18,6 L6,18");
 
     private sealed class ThemePalette
     {
@@ -128,8 +140,44 @@ public partial class MainWindow : Window
         ActiveFg = CreateFrozenBrush(147, 197, 253),
     };
 
+    private sealed class PdfTabDocument
+    {
+        public required int Id { get; init; }
+        public required string FilePath { get; init; }
+        public required string FileName { get; init; }
+        public string? Password { get; set; }
+        public bool IsPasswordProtected { get; set; }
+        public StorageFile? StorageFile { get; set; }
+        public int PageCount { get; set; }
+        public Dictionary<int, Size> PageSizes { get; } = new();
+        public double BasePageWidth { get; set; } = 595.28;
+        public double BasePageHeight { get; set; } = 841.89;
+        public int CurrentPage { get; set; } = 1;
+        public double ScrollOffsetY { get; set; }
+        public double ScrollOffsetX { get; set; }
+        public double Zoom { get; set; } = 1.0;
+        public FitMode FitMode { get; set; } = FitMode.FitWidth;
+        public int Rotation { get; set; }
+        public PageLayoutMode LayoutMode { get; set; } = PageLayoutMode.Continuous;
+        public string SearchQuery { get; set; } = string.Empty;
+        public int NextHighlightId { get; set; }
+        public List<PageHighlight> Highlights { get; } = new();
+    }
+
     private nint _hwnd;
+    private HwndSource? _hwndSource;
     private double _cachedDpiScale = 1.0;
+
+    private readonly List<PdfTabDocument> _tabs = new();
+    private PdfTabDocument? _activeTab;
+    private int _nextTabId;
+    private int _tabSwitchGeneration;
+    private bool _suppressSearchTimer;
+    private bool _isPasswordProtected;
+
+    private FitMode _defaultFitMode = FitMode.FitWidth;
+    private double _defaultZoom = 1.0;
+    private PageLayoutMode _defaultLayoutMode = PageLayoutMode.Continuous;
 
     private WinPdf.PdfDocument? _pdfDoc;
     private string _currentFilePath = string.Empty;
@@ -150,7 +198,7 @@ public partial class MainWindow : Window
     private double _basePageWidth = 595.28;
     private double _basePageHeight = 841.89;
 
-    // Lazy on-demand text index, search, selection & highlights
+    // Lazy on-demand text index, search, selection & highlights (active tab only)
     private readonly Dictionary<int, PageTextIndex> _textIndex = new();
     private readonly HashSet<int> _indexingPages = new();
     private bool _fullTextIndexed;
@@ -160,7 +208,7 @@ public partial class MainWindow : Window
     private int _activeMatchIndex = -1;
 
     private int _nextHighlightId;
-    private readonly List<PageHighlight> _highlights = new();
+    private List<PageHighlight> _highlights = new();
 
     private int _selectedPage;
     private string _selectedText = string.Empty;
@@ -177,7 +225,7 @@ public partial class MainWindow : Window
     private readonly Dictionary<int, PageSlot> _pageSlots = new();
     private readonly List<PageSlot> _orderedSlots = new();
     private readonly Dictionary<int, ThumbSlot> _thumbSlots = new();
-    private readonly Dictionary<int, Size> _pageSizes = new();
+    private Dictionary<int, Size> _pageSizes = new();
     private readonly Dictionary<RenderCacheKey, LinkedListNode<CacheEntry>> _pageCacheMap = new();
     private readonly LinkedList<CacheEntry> _pageCacheLru = new();
     private readonly object _pageCacheLock = new();
@@ -195,62 +243,24 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _resizeTimer;
     private readonly DispatcherTimer _searchTimer;
     private readonly DispatcherTimer _toastTimer;
+    private readonly DispatcherTimer _idleTrimTimer;
 
     private readonly record struct RenderCacheKey(int PageNumber, int PixelWidth, int PixelHeight, int Rotation);
     private readonly record struct CacheEntry(RenderCacheKey Key, BitmapSource Bitmap, long ByteSize);
 
     /// <summary>
-    /// Lightweight worker pool using a SemaphoreSlim + Stack instead of System.Threading.Channels.
+    /// Single-document async serializer so Windows.Data.Pdf never allocates duplicate engine instances per tab.
     /// </summary>
     private sealed class PdfRenderPool : IDisposable
     {
         private readonly object _sync = new();
-        private readonly Stack<WinPdf.PdfDocument> _available;
-        private readonly SemaphoreSlim _sem;
-        private readonly CancellationTokenSource _expansionCts = new();
+        private readonly SemaphoreSlim _sem = new(1, 1);
+        private WinPdf.PdfDocument? _doc;
         private bool _disposed;
 
-        public PdfRenderPool(WinPdf.PdfDocument primaryDoc, StorageFile file, string? password, int workerCount)
+        public PdfRenderPool(WinPdf.PdfDocument doc)
         {
-            int maxWorkers = Math.Max(1, workerCount);
-            _available = new Stack<WinPdf.PdfDocument>(maxWorkers);
-            _available.Push(primaryDoc);
-            _sem = new SemaphoreSlim(1, maxWorkers);
-
-            if (maxWorkers > 1)
-            {
-                CancellationToken ct = _expansionCts.Token;
-                _ = Task.Run(async () =>
-                {
-                    NativeWinApi.SetCurrentThreadBelowNormal(true);
-                    try
-                    {
-                        for (int i = 1; i < maxWorkers; i++)
-                        {
-                            if (ct.IsCancellationRequested) return;
-                            WinPdf.PdfDocument extraDoc = string.IsNullOrEmpty(password)
-                                ? await WinPdf.PdfDocument.LoadFromFileAsync(file).AsTask(ct).ConfigureAwait(false)
-                                : await WinPdf.PdfDocument.LoadFromFileAsync(file, password).AsTask(ct).ConfigureAwait(false);
-
-                            if (ct.IsCancellationRequested) return;
-                            lock (_sync)
-                            {
-                                if (_disposed) return;
-                                _available.Push(extraDoc);
-                                _sem.Release();
-                            }
-                        }
-                    }
-                    catch
-                    {
-                        // Continue with already-opened workers
-                    }
-                    finally
-                    {
-                        NativeWinApi.SetCurrentThreadBelowNormal(false);
-                    }
-                }, ct);
-            }
+            _doc = doc;
         }
 
         public async ValueTask<WinPdf.PdfDocument> RentAsync(CancellationToken token)
@@ -258,18 +268,20 @@ public partial class MainWindow : Window
             await _sem.WaitAsync(token).ConfigureAwait(false);
             lock (_sync)
             {
-                if (_disposed || _available.Count == 0)
+                if (_disposed || _doc == null)
+                {
+                    _sem.Release();
                     throw new ObjectDisposedException(nameof(PdfRenderPool));
-                return _available.Pop();
+                }
+                return _doc;
             }
         }
 
-        public void Return(WinPdf.PdfDocument doc)
+        public void Return()
         {
             lock (_sync)
             {
                 if (_disposed) return;
-                _available.Push(doc);
                 _sem.Release();
             }
         }
@@ -280,10 +292,8 @@ public partial class MainWindow : Window
             {
                 if (_disposed) return;
                 _disposed = true;
-                _available.Clear();
+                _doc = null;
             }
-            _expansionCts.Cancel();
-            _expansionCts.Dispose();
             _sem.Dispose();
         }
     }
@@ -314,7 +324,7 @@ public partial class MainWindow : Window
         public bool Rendering { get; set; }
     }
 
-    public MainWindow(string? initialFile = null)
+    public MainWindow(IReadOnlyList<string>? initialFiles = null)
     {
         InitializeComponent();
 
@@ -361,11 +371,24 @@ public partial class MainWindow : Window
             ToastBanner.Visibility = Visibility.Collapsed;
         };
 
+        _idleTrimTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(15) };
+        _idleTrimTimer.Tick += (_, _) =>
+        {
+            _idleTrimTimer.Stop();
+            if (Volatile.Read(ref _viewportRenderPending) == 0 && !_fullTextIndexingInProgress)
+            {
+                CompactAndTrimMemory(compactHeap: false);
+            }
+        };
+
         SourceInitialized += (_, _) =>
         {
             _hwnd = new WindowInteropHelper(this).Handle;
             _cachedDpiScale = NativeWinApi.GetWindowDpiScale(_hwnd);
             NativeWinApi.SetWindowDarkTitleBar(_hwnd, _darkMode);
+            NativeWinApi.RegisterIpcWindow(_hwnd);
+            _hwndSource = HwndSource.FromHwnd(_hwnd);
+            _hwndSource?.AddHook(WndProc);
         };
 
         DpiChanged += (_, e) =>
@@ -373,17 +396,31 @@ public partial class MainWindow : Window
             _cachedDpiScale = Math.Clamp(e.NewDpi.DpiScaleX, 1.0, 2.0);
         };
 
+        Activated += (_, _) => _idleTrimTimer.Stop();
+        Deactivated += (_, _) =>
+        {
+            _idleTrimTimer.Stop();
+            _idleTrimTimer.Start();
+        };
+
         StateChanged += (_, _) =>
         {
             if (WindowState == WindowState.Minimized)
             {
+                _idleTrimTimer.Stop();
                 NativeWinApi.SetEcoQos(true);
                 ClearPageCache();
-                NativeWinApi.TrimWorkingSet();
+                ReleaseThumbnailBitmaps();
+                CompactAndTrimMemory(compactHeap: true);
             }
             else
             {
                 NativeWinApi.SetEcoQos(false);
+                if (_pdfDoc != null)
+                {
+                    _viewportRenderTimer.Start();
+                    if (_sidebarOpen) _thumbRenderTimer.Start();
+                }
             }
         };
 
@@ -398,22 +435,51 @@ public partial class MainWindow : Window
             _resizeTimer.Stop();
             _searchTimer.Stop();
             _toastTimer.Stop();
-            CancelAndDispose(ref _renderCts);
-            CancelAndDispose(ref _thumbRenderCts);
-            CancelAndDispose(ref _textIndexCts);
-            _renderPool?.Dispose();
-            _renderPool = null;
-            ClearPageCache();
+            _idleTrimTimer.Stop();
+            if (_hwndSource != null)
+            {
+                _hwndSource.RemoveHook(WndProc);
+                _hwndSource = null;
+            }
+            NativeWinApi.UnregisterIpcWindow(_hwnd);
+            UnloadActiveDocumentResources();
         };
 
         Loaded += async (_, _) =>
         {
             UpdateToolbarLayout(ActualWidth > 0 ? ActualWidth : Width);
-            if (!string.IsNullOrWhiteSpace(initialFile) && File.Exists(initialFile))
+            if (initialFiles is { Count: > 0 })
             {
-                await OpenPdfAsync(initialFile);
+                await OpenFilesAsync(initialFiles);
             }
         };
+    }
+
+    private nint WndProc(nint hwnd, int msg, nint wParam, nint lParam, ref bool handled)
+    {
+        if (msg == NativeWinApi.WmCopyData && NativeWinApi.TryReadCopyDataFiles(lParam, out string[] files))
+        {
+            handled = true;
+            Dispatcher.BeginInvoke(async () =>
+            {
+                NativeWinApi.RestoreAndFocusWindow(_hwnd);
+                if (files.Length > 0)
+                {
+                    await OpenFilesAsync(files);
+                }
+            });
+        }
+        return 0;
+    }
+
+    private static void CompactAndTrimMemory(bool compactHeap)
+    {
+        if (compactHeap)
+        {
+            System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        }
+        NativeWinApi.TrimWorkingSet();
     }
 
     private static SolidColorBrush CreateFrozenBrush(byte r, byte g, byte b)
@@ -462,18 +528,21 @@ public partial class MainWindow : Window
             if (NativeWinApi.TryReadRegString(hKey, "FitMode", out string fitStr) &&
                 Enum.TryParse(fitStr, ignoreCase: true, out FitMode savedFit))
             {
+                _defaultFitMode = savedFit;
                 _fitMode = savedFit;
             }
 
             if (NativeWinApi.TryReadRegString(hKey, "Zoom", out string zoomStr) &&
                 double.TryParse(zoomStr, NumberStyles.Float, CultureInfo.InvariantCulture, out double savedZoom))
             {
-                _zoom = Math.Clamp(savedZoom, MinZoom, MaxZoom);
+                _defaultZoom = Math.Clamp(savedZoom, MinZoom, MaxZoom);
+                _zoom = _defaultZoom;
             }
 
             if (NativeWinApi.TryReadRegString(hKey, "LayoutMode", out string layoutStr) &&
                 Enum.TryParse(layoutStr, ignoreCase: true, out PageLayoutMode savedLayout))
             {
+                _defaultLayoutMode = savedLayout;
                 _layoutMode = savedLayout;
             }
 
@@ -502,9 +571,9 @@ public partial class MainWindow : Window
 
         try
         {
-            NativeWinApi.WriteRegString(hKey, "FitMode", _fitMode.ToString());
-            NativeWinApi.WriteRegString(hKey, "Zoom", _zoom.ToString("F3", CultureInfo.InvariantCulture));
-            NativeWinApi.WriteRegString(hKey, "LayoutMode", _layoutMode.ToString());
+            NativeWinApi.WriteRegString(hKey, "FitMode", _defaultFitMode.ToString());
+            NativeWinApi.WriteRegString(hKey, "Zoom", _defaultZoom.ToString("F3", CultureInfo.InvariantCulture));
+            NativeWinApi.WriteRegString(hKey, "LayoutMode", _defaultLayoutMode.ToString());
             NativeWinApi.WriteRegDword(hKey, "SidebarOpen", _sidebarOpen ? 1 : 0);
             NativeWinApi.WriteRegDword(hKey, "DarkMode", _darkMode ? 1 : 0);
         }
@@ -556,133 +625,634 @@ public partial class MainWindow : Window
         return false;
     }
 
+    private PdfTabDocument CreateTabDocument(string fullPath)
+    {
+        return new PdfTabDocument
+        {
+            Id = ++_nextTabId,
+            FilePath = fullPath,
+            FileName = IoPath.GetFileName(fullPath),
+            Zoom = _defaultZoom,
+            FitMode = _defaultFitMode,
+            LayoutMode = _defaultLayoutMode,
+        };
+    }
+
+    private PdfTabDocument? FindTabByPath(string fullPath)
+    {
+        for (int i = 0; i < _tabs.Count; i++)
+        {
+            if (string.Equals(_tabs[i].FilePath, fullPath, StringComparison.OrdinalIgnoreCase))
+                return _tabs[i];
+        }
+        return null;
+    }
+
+    private void SaveActiveTabState()
+    {
+        PdfTabDocument? tab = _activeTab;
+        if (tab == null || _pdfDoc == null) return;
+
+        tab.Password = _currentPassword;
+        tab.IsPasswordProtected = _isPasswordProtected;
+        tab.PageCount = _pageCount;
+        tab.BasePageWidth = _basePageWidth;
+        tab.BasePageHeight = _basePageHeight;
+        tab.CurrentPage = _currentPage;
+        tab.ScrollOffsetY = ViewportScroll.VerticalOffset;
+        tab.ScrollOffsetX = ViewportScroll.HorizontalOffset;
+        tab.Zoom = _zoom;
+        tab.FitMode = _fitMode;
+        tab.Rotation = _rotation;
+        tab.LayoutMode = _layoutMode;
+        tab.SearchQuery = SearchInput.Text;
+        tab.NextHighlightId = _nextHighlightId;
+    }
+
+    private void UnloadActiveDocumentResources()
+    {
+        _viewportRenderTimer.Stop();
+        _thumbRenderTimer.Stop();
+        _resizeTimer.Stop();
+        _searchTimer.Stop();
+        CancelAndDispose(ref _renderCts);
+        CancelAndDispose(ref _thumbRenderCts);
+        CancelAndDispose(ref _textIndexCts);
+        _renderPool?.Dispose();
+        _renderPool = null;
+        _pdfDoc = null;
+
+        // Release all visual & bitmap references immediately so GC can reclaim them
+        for (int i = 0; i < _orderedSlots.Count; i++)
+        {
+            _orderedSlots[i].Image.Source = null;
+        }
+        PagesContainer.Children.Clear();
+        _pageSlots.Clear();
+        _orderedSlots.Clear();
+
+        foreach (var slot in _thumbSlots.Values)
+        {
+            slot.Image.Source = null;
+        }
+        ThumbContainer.Children.Clear();
+        _thumbSlots.Clear();
+        _thumbnailsBuilt = false;
+        _lastHighlightedPage = -1;
+
+        ClearPageCache();
+
+        // Drop lazy text index & search matches for inactive tab to minimize RAM
+        _textIndex.Clear();
+        _indexingPages.Clear();
+        _fullTextIndexed = false;
+        _fullTextIndexingInProgress = false;
+        _searchMatches.Clear();
+        _activeMatchIndex = -1;
+        ClearSelection();
+    }
+
+    private void SetSearchInputSilent(string text)
+    {
+        _suppressSearchTimer = true;
+        try
+        {
+            SearchInput.Text = text;
+            SearchPlaceholder.Visibility = string.IsNullOrEmpty(text) ? Visibility.Visible : Visibility.Collapsed;
+            SearchNavPanel.Visibility = string.IsNullOrWhiteSpace(text) ? Visibility.Collapsed : Visibility.Visible;
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                SearchCountText.Text = "0/0";
+            }
+        }
+        finally
+        {
+            _suppressSearchTimer = false;
+        }
+    }
+
+    private void ShowEmptyWorkspace()
+    {
+        _activeTab = null;
+        _currentFilePath = string.Empty;
+        _currentPassword = null;
+        _isPasswordProtected = false;
+        _fileName = string.Empty;
+        _pageCount = 0;
+        _currentPage = 1;
+        _rotation = 0;
+        _pageSizes = new();
+        _highlights = new();
+        _nextHighlightId = 0;
+
+        SetSearchInputSilent(string.Empty);
+        Title = AppTitle;
+        FileNameText.Text = string.Empty;
+        FileNameText.ToolTip = null;
+        LockedBadge.Visibility = Visibility.Collapsed;
+        WelcomeCard.Visibility = Visibility.Visible;
+        RebuildTabStrip();
+        SyncToolbarState();
+    }
+
+    private async Task<(WinPdf.PdfDocument? Doc, string? UsedPassword, bool Cancelled)> LoadPdfDocumentWithPasswordPromptAsync(
+        StorageFile storageFile,
+        string fileName,
+        string fullPath,
+        string? knownPassword)
+    {
+        try
+        {
+            WinPdf.PdfDocument doc = string.IsNullOrEmpty(knownPassword)
+                ? await WinPdf.PdfDocument.LoadFromFileAsync(storageFile)
+                : await WinPdf.PdfDocument.LoadFromFileAsync(storageFile, knownPassword);
+            return (doc, knownPassword, false);
+        }
+        catch (Exception loadEx) when (IsPasswordError(loadEx) || PdfEncryptionProbe.IsEncrypted(fullPath))
+        {
+            var dlg = new PasswordDialog(
+                fileName,
+                _darkMode,
+                async pwd =>
+                {
+                    try
+                    {
+                        var unlocked = await WinPdf.PdfDocument.LoadFromFileAsync(storageFile, pwd);
+                        return (unlocked, null, null);
+                    }
+                    catch (Exception pwdEx) when (IsPasswordError(pwdEx))
+                    {
+                        return (null, "Incorrect password. Please try again.", null);
+                    }
+                    catch (Exception otherEx)
+                    {
+                        return (null, null, otherEx);
+                    }
+                });
+
+            if (IsLoaded)
+            {
+                dlg.Owner = this;
+                dlg.WindowStartupLocation = WindowStartupLocation.CenterOwner;
+            }
+            else
+            {
+                dlg.WindowStartupLocation = WindowStartupLocation.CenterScreen;
+            }
+
+            if (dlg.ShowDialog() != true)
+            {
+                if (dlg.FatalError != null)
+                {
+                    ShowError($"Could not open PDF:\n{dlg.FatalError.Message}");
+                }
+                return (null, null, true);
+            }
+
+            return (dlg.UnlockedDocument, dlg.EnteredPassword, dlg.UnlockedDocument == null);
+        }
+    }
+
+    private async Task OpenFilesAsync(IReadOnlyList<string> paths)
+    {
+        if (paths.Count == 0) return;
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var uniqueValid = new List<string>(paths.Count);
+        for (int i = 0; i < paths.Count; i++)
+        {
+            string raw = paths[i];
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            string full;
+            try { full = IoPath.GetFullPath(raw); } catch { continue; }
+            if (!File.Exists(full) || !seen.Add(full)) continue;
+            uniqueValid.Add(full);
+        }
+
+        if (uniqueValid.Count == 0) return;
+
+        // Add all preceding files as lightweight unloaded tabs (zero RAM until activated)
+        PdfTabDocument? targetTab = null;
+        for (int i = 0; i < uniqueValid.Count - 1; i++)
+        {
+            string p = uniqueValid[i];
+            if (FindTabByPath(p) == null)
+            {
+                _tabs.Add(CreateTabDocument(p));
+            }
+        }
+
+        string lastPath = uniqueValid[^1];
+        targetTab = FindTabByPath(lastPath);
+        if (targetTab != null)
+        {
+            RebuildTabStrip();
+            if (targetTab != _activeTab)
+            {
+                await ActivateTabAsync(targetTab, isNewOpen: false);
+            }
+            return;
+        }
+
+        await OpenPdfAsync(lastPath);
+    }
+
+    private enum TabActivateResult
+    {
+        Success,
+        FailedOrCancelled,
+        Superseded,
+    }
+
     private async Task OpenPdfAsync(string path)
     {
         try
         {
             string fullPath = IoPath.GetFullPath(path);
-            StorageFile storageFile = await StorageFile.GetFileFromPathAsync(fullPath);
-            string fileName = IoPath.GetFileName(fullPath);
-
-            WinPdf.PdfDocument? doc;
-            string? usedPassword = null;
-
-            try
+            PdfTabDocument? existing = FindTabByPath(fullPath);
+            if (existing != null)
             {
-                doc = await WinPdf.PdfDocument.LoadFromFileAsync(storageFile);
-            }
-            catch (Exception loadEx) when (IsPasswordError(loadEx) || PdfEncryptionProbe.IsEncrypted(fullPath))
-            {
-                var dlg = new PasswordDialog(
-                    fileName,
-                    _darkMode,
-                    async pwd =>
-                    {
-                        try
-                        {
-                            var unlocked = await WinPdf.PdfDocument.LoadFromFileAsync(storageFile, pwd);
-                            return (unlocked, null, null);
-                        }
-                        catch (Exception pwdEx) when (IsPasswordError(pwdEx))
-                        {
-                            return (null, "Incorrect password. Please try again.", null);
-                        }
-                        catch (Exception otherEx)
-                        {
-                            return (null, null, otherEx);
-                        }
-                    });
-
-                if (IsLoaded)
+                if (existing != _activeTab)
                 {
-                    dlg.Owner = this;
-                    dlg.WindowStartupLocation = WindowStartupLocation.CenterOwner;
+                    await ActivateTabAsync(existing, isNewOpen: false);
                 }
-                else
+                return;
+            }
+
+            PdfTabDocument newTab = CreateTabDocument(fullPath);
+            _tabs.Add(newTab);
+            RebuildTabStrip();
+
+            TabActivateResult result = await ActivateTabAsync(newTab, isNewOpen: true);
+            if (result == TabActivateResult.FailedOrCancelled)
+            {
+                _tabs.Remove(newTab);
+                RebuildTabStrip();
+                if (_activeTab == null && _tabs.Count > 0)
                 {
-                    dlg.WindowStartupLocation = WindowStartupLocation.CenterScreen;
+                    await ActivateTabAsync(_tabs[^1], isNewOpen: false);
                 }
-
-                if (dlg.ShowDialog() != true)
+                else if (_activeTab == null)
                 {
-                    if (dlg.FatalError != null)
-                    {
-                        ShowError($"Could not open PDF:\n{dlg.FatalError.Message}");
-                    }
-                    return;
+                    ShowEmptyWorkspace();
                 }
-
-                doc = dlg.UnlockedDocument;
-                usedPassword = dlg.EnteredPassword;
-                if (doc == null) return;
-            }
-
-            bool replacingExisting = _pdfDoc != null;
-            CancelAndDispose(ref _renderCts);
-            CancelAndDispose(ref _thumbRenderCts);
-            CancelAndDispose(ref _textIndexCts);
-            _renderPool?.Dispose();
-
-            _pdfDoc = doc;
-            _pageCount = (int)doc.PageCount;
-            int workers = _pageCount <= 1 ? 1 : MaxRenderWorkers;
-            _renderPool = new PdfRenderPool(doc, storageFile, usedPassword, workers);
-            _currentFilePath = fullPath;
-            _currentPassword = usedPassword;
-            _fileName = fileName;
-            _currentPage = 1;
-            _lastHighlightedPage = -1;
-            _rotation = 0;
-
-            _pageSizes.Clear();
-            ClearPageCache();
-            _textIndex.Clear();
-            _indexingPages.Clear();
-            _fullTextIndexed = false;
-            _fullTextIndexingInProgress = false;
-            _highlights.Clear();
-            _searchMatches.Clear();
-            _activeMatchIndex = -1;
-            ClearSelection();
-            SearchInput.Text = string.Empty;
-            SearchNavPanel.Visibility = Visibility.Collapsed;
-
-            if (_pageCount > 0)
-            {
-                Size firstSize = GetPageSize(1);
-                _basePageWidth = firstSize.Width;
-                _basePageHeight = firstSize.Height;
-            }
-
-            bool isProtected = doc.IsPasswordProtected || !string.IsNullOrEmpty(usedPassword);
-            Title = $"{_fileName} - {AppTitle}";
-            FileNameText.Text = _fileName;
-            FileNameText.ToolTip = fullPath;
-            LockedBadge.Visibility = isProtected ? Visibility.Visible : Visibility.Collapsed;
-            WelcomeCard.Visibility = Visibility.Collapsed;
-
-            if (_fitMode != FitMode.Custom)
-            {
-                _zoom = ComputeAutoZoom();
-            }
-
-            RebuildThumbnails();
-            RebuildViewportPages(1);
-            SyncToolbarState();
-
-            if (!string.IsNullOrEmpty(usedPassword))
-            {
-                ShowToast("Unlocked password-protected PDF");
-            }
-
-            if (replacingExisting)
-            {
-                NativeWinApi.TrimWorkingSet();
             }
         }
         catch (Exception ex)
         {
             ShowError($"Could not open PDF:\n{ex.Message}");
+        }
+    }
+
+    private async Task<TabActivateResult> ActivateTabAsync(PdfTabDocument tab, bool isNewOpen)
+    {
+        int gen = ++_tabSwitchGeneration;
+        try
+        {
+            if (!File.Exists(tab.FilePath))
+            {
+                ShowError($"File not found:\n{tab.FilePath}");
+                return TabActivateResult.FailedOrCancelled;
+            }
+
+            StorageFile storageFile = tab.StorageFile ?? await StorageFile.GetFileFromPathAsync(tab.FilePath);
+            if (gen != _tabSwitchGeneration) return TabActivateResult.Superseded;
+
+            var (doc, usedPassword, cancelled) = await LoadPdfDocumentWithPasswordPromptAsync(
+                storageFile,
+                tab.FileName,
+                tab.FilePath,
+                tab.Password);
+
+            if (gen != _tabSwitchGeneration) return TabActivateResult.Superseded;
+            if (cancelled || doc == null) return TabActivateResult.FailedOrCancelled;
+
+            bool hadPreviousDoc = _pdfDoc != null;
+            if (_activeTab != null && _activeTab != tab)
+            {
+                SaveActiveTabState();
+            }
+
+            UnloadActiveDocumentResources();
+
+            _activeTab = tab;
+            tab.StorageFile = storageFile;
+            tab.Password = usedPassword;
+            tab.IsPasswordProtected = doc.IsPasswordProtected || !string.IsNullOrEmpty(usedPassword);
+            tab.PageCount = (int)doc.PageCount;
+
+            _pdfDoc = doc;
+            _renderPool = new PdfRenderPool(doc);
+            _currentFilePath = tab.FilePath;
+            _currentPassword = tab.Password;
+            _isPasswordProtected = tab.IsPasswordProtected;
+            _fileName = tab.FileName;
+            _pageCount = tab.PageCount;
+            _pageSizes = tab.PageSizes;
+            _highlights = tab.Highlights;
+            _nextHighlightId = tab.NextHighlightId;
+            _currentPage = Math.Clamp(tab.CurrentPage, 1, Math.Max(1, _pageCount));
+            _zoom = tab.Zoom;
+            _fitMode = tab.FitMode;
+            _rotation = tab.Rotation;
+            _layoutMode = tab.LayoutMode;
+            _basePageWidth = tab.BasePageWidth;
+            _basePageHeight = tab.BasePageHeight;
+
+            if (_pageCount > 0 && _pageSizes.Count == 0)
+            {
+                Size firstSize = GetPageSize(1);
+                _basePageWidth = firstSize.Width;
+                _basePageHeight = firstSize.Height;
+                tab.BasePageWidth = _basePageWidth;
+                tab.BasePageHeight = _basePageHeight;
+            }
+
+            SetSearchInputSilent(tab.SearchQuery);
+
+            Title = $"{_fileName} - {AppTitle}";
+            FileNameText.Text = _fileName;
+            FileNameText.ToolTip = tab.FilePath;
+            LockedBadge.Visibility = _isPasswordProtected ? Visibility.Visible : Visibility.Collapsed;
+            WelcomeCard.Visibility = Visibility.Collapsed;
+
+            if (_fitMode != FitMode.Custom)
+            {
+                _zoom = ComputeAutoZoom();
+                tab.Zoom = _zoom;
+            }
+
+            RebuildTabStrip();
+            RebuildThumbnails();
+            RebuildViewportPages(
+                scrollToPage: isNewOpen ? 1 : _currentPage,
+                restoreScrollY: isNewOpen ? null : tab.ScrollOffsetY,
+                restoreScrollX: isNewOpen ? null : tab.ScrollOffsetX);
+            SyncToolbarState();
+
+            if (!string.IsNullOrWhiteSpace(tab.SearchQuery))
+            {
+                ExecuteSearch(jumpToFirst: false);
+            }
+
+            if (isNewOpen && !string.IsNullOrEmpty(usedPassword))
+            {
+                ShowToast("Unlocked password-protected PDF");
+            }
+
+            if (hadPreviousDoc)
+            {
+                CompactAndTrimMemory(compactHeap: true);
+            }
+
+            return TabActivateResult.Success;
+        }
+        catch (Exception ex)
+        {
+            ShowError($"Could not open PDF:\n{ex.Message}");
+            return TabActivateResult.FailedOrCancelled;
+        }
+    }
+
+    private void CloseTab(PdfTabDocument tab)
+    {
+        int idx = _tabs.IndexOf(tab);
+        if (idx < 0) return;
+
+        bool wasActive = tab == _activeTab;
+        _tabs.RemoveAt(idx);
+
+        // Clear sensitive/cached data immediately
+        tab.Password = null;
+        tab.StorageFile = null;
+        tab.Highlights.Clear();
+        tab.PageSizes.Clear();
+
+        if (!wasActive)
+        {
+            RebuildTabStrip();
+            return;
+        }
+
+        _tabSwitchGeneration++;
+        UnloadActiveDocumentResources();
+
+        if (_tabs.Count == 0)
+        {
+            ShowEmptyWorkspace();
+            CompactAndTrimMemory(compactHeap: true);
+            return;
+        }
+
+        PdfTabDocument next = _tabs[Math.Min(idx, _tabs.Count - 1)];
+        _activeTab = null;
+        CompactAndTrimMemory(compactHeap: true);
+        _ = ActivateTabAsync(next, isNewOpen: false);
+    }
+
+    private void CloseOtherTabs(PdfTabDocument keepTab)
+    {
+        for (int i = _tabs.Count - 1; i >= 0; i--)
+        {
+            PdfTabDocument t = _tabs[i];
+            if (t == keepTab) continue;
+            t.Password = null;
+            t.StorageFile = null;
+            t.Highlights.Clear();
+            t.PageSizes.Clear();
+            _tabs.RemoveAt(i);
+        }
+
+        RebuildTabStrip();
+        if (_activeTab != keepTab)
+        {
+            _ = ActivateTabAsync(keepTab, isNewOpen: false);
+        }
+    }
+
+    private void CloseAllTabs()
+    {
+        if (_tabs.Count == 0) return;
+        _tabSwitchGeneration++;
+        for (int i = 0; i < _tabs.Count; i++)
+        {
+            _tabs[i].Password = null;
+            _tabs[i].StorageFile = null;
+            _tabs[i].Highlights.Clear();
+            _tabs[i].PageSizes.Clear();
+        }
+        _tabs.Clear();
+        UnloadActiveDocumentResources();
+        ShowEmptyWorkspace();
+        CompactAndTrimMemory(compactHeap: true);
+    }
+
+    private void CycleTab(int delta)
+    {
+        if (_tabs.Count <= 1 || _activeTab == null) return;
+        int idx = _tabs.IndexOf(_activeTab);
+        if (idx < 0) return;
+        int nextIdx = (idx + delta + _tabs.Count) % _tabs.Count;
+        _ = ActivateTabAsync(_tabs[nextIdx], isNewOpen: false);
+    }
+
+    private void RebuildTabStrip()
+    {
+        TabsContainer.Children.Clear();
+        if (_tabs.Count == 0)
+        {
+            TabBar.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        TabBar.Visibility = Visibility.Visible;
+        var cardBg = (Brush)Application.Current.Resources["CardBg"];
+        var surfaceBg = (Brush)Application.Current.Resources["SurfaceBg"];
+        var borderBrush = (Brush)Application.Current.Resources["BorderBrushColor"];
+        var accent = (Brush)Application.Current.Resources["AccentBrush"];
+        var textPrimary = (Brush)Application.Current.Resources["TextPrimary"];
+        var textMuted = (Brush)Application.Current.Resources["TextMuted"];
+
+        Border? activeBorder = null;
+
+        for (int i = 0; i < _tabs.Count; i++)
+        {
+            PdfTabDocument tab = _tabs[i];
+            bool isActive = tab == _activeTab;
+
+            var row = new Grid();
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = StarGridLength });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            if (tab.IsPasswordProtected)
+            {
+                var lockIcon = new System.Windows.Shapes.Path
+                {
+                    Data = TabLockIconGeometry,
+                    Stroke = isActive ? accent : textMuted,
+                    StrokeThickness = 2.0,
+                    StrokeStartLineCap = PenLineCap.Round,
+                    StrokeEndLineCap = PenLineCap.Round,
+                    StrokeLineJoin = PenLineJoin.Round,
+                    Stretch = Stretch.Uniform,
+                    Width = 11,
+                    Height = 11,
+                    Margin = TabLockMargin,
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                Grid.SetColumn(lockIcon, 0);
+                row.Children.Add(lockIcon);
+            }
+
+            var title = new TextBlock
+            {
+                Text = tab.FileName,
+                FontSize = 11.5,
+                FontWeight = isActive ? FontWeights.SemiBold : FontWeights.Normal,
+                Foreground = isActive ? textPrimary : textMuted,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+            };
+            Grid.SetColumn(title, 1);
+            row.Children.Add(title);
+
+            var closeBtn = new Button
+            {
+                Style = (Style)Application.Current.Resources["MiniIconBtn"],
+                Width = 18,
+                Height = 18,
+                Margin = TabCloseMargin,
+                VerticalAlignment = VerticalAlignment.Center,
+                ToolTip = "Close Tab (Ctrl+W)",
+                Content = new System.Windows.Shapes.Path
+                {
+                    Data = TabCloseIconGeometry,
+                    Stroke = textMuted,
+                    StrokeThickness = 2.2,
+                    StrokeStartLineCap = PenLineCap.Round,
+                    Stretch = Stretch.Uniform,
+                    Width = 8,
+                    Height = 8,
+                },
+            };
+            PdfTabDocument capturedTab = tab;
+            closeBtn.Click += (_, ev) =>
+            {
+                ev.Handled = true;
+                CloseTab(capturedTab);
+            };
+            Grid.SetColumn(closeBtn, 2);
+            row.Children.Add(closeBtn);
+
+            var tabBorder = new Border
+            {
+                Height = 29,
+                MinWidth = 96,
+                MaxWidth = 220,
+                Padding = TabItemPadding,
+                Margin = TabItemMargin,
+                CornerRadius = TabCornerRadius,
+                Background = isActive ? cardBg : surfaceBg,
+                BorderBrush = isActive ? accent : borderBrush,
+                BorderThickness = isActive ? TabActiveBorderThickness : TabInactiveBorderThickness,
+                Cursor = Cursors.Hand,
+                ToolTip = tab.FilePath,
+                Child = row,
+            };
+
+            tabBorder.MouseLeftButtonDown += (_, ev) =>
+            {
+                if (ev.ClickCount == 1 && capturedTab != _activeTab)
+                {
+                    _ = ActivateTabAsync(capturedTab, isNewOpen: false);
+                }
+            };
+            tabBorder.MouseDown += (_, ev) =>
+            {
+                if (ev.ChangedButton == MouseButton.Middle)
+                {
+                    ev.Handled = true;
+                    CloseTab(capturedTab);
+                }
+            };
+            tabBorder.MouseRightButtonUp += (_, ev) =>
+            {
+                ev.Handled = true;
+                var menu = new ContextMenu();
+                var closeItem = new MenuItem { Header = "Close Tab (Ctrl+W)" };
+                closeItem.Click += (_, _) => CloseTab(capturedTab);
+                menu.Items.Add(closeItem);
+
+                var closeOthers = new MenuItem { Header = "Close Other Tabs", IsEnabled = _tabs.Count > 1 };
+                closeOthers.Click += (_, _) => CloseOtherTabs(capturedTab);
+                menu.Items.Add(closeOthers);
+
+                var closeAll = new MenuItem { Header = "Close All Tabs" };
+                closeAll.Click += (_, _) => CloseAllTabs();
+                menu.Items.Add(closeAll);
+
+                menu.PlacementTarget = tabBorder;
+                menu.IsOpen = true;
+            };
+
+            TabsContainer.Children.Add(tabBorder);
+            if (isActive) activeBorder = tabBorder;
+        }
+
+        if (activeBorder != null)
+        {
+            Border target = activeBorder;
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () => target.BringIntoView());
+        }
+    }
+
+    private void TabsScroll_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (TabsScroll.ScrollableWidth > 0)
+        {
+            TabsScroll.ScrollToHorizontalOffset(TabsScroll.HorizontalOffset - e.Delta * 0.6);
+            e.Handled = true;
         }
     }
 
@@ -1038,7 +1608,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private void RebuildViewportPages(int? scrollToPage = null)
+    private void RebuildViewportPages(int? scrollToPage = null, double? restoreScrollY = null, double? restoreScrollX = null)
     {
         if (_pdfDoc == null || _pageCount <= 0)
         {
@@ -1084,8 +1654,22 @@ public partial class MainWindow : Window
         Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
         {
             ViewportScroll.UpdateLayout();
-            ViewportScroll.ScrollToHorizontalOffset(ViewportScroll.ScrollableWidth / 2.0);
-            if (scrollToPage.HasValue && _layoutMode == PageLayoutMode.Continuous)
+            if (restoreScrollX.HasValue)
+            {
+                ViewportScroll.ScrollToHorizontalOffset(Math.Clamp(restoreScrollX.Value, 0, ViewportScroll.ScrollableWidth));
+            }
+            else
+            {
+                ViewportScroll.ScrollToHorizontalOffset(ViewportScroll.ScrollableWidth / 2.0);
+            }
+
+            if (restoreScrollY.HasValue)
+            {
+                _programmaticScroll = true;
+                ViewportScroll.ScrollToVerticalOffset(Math.Clamp(restoreScrollY.Value, 0, ViewportScroll.ScrollableHeight));
+                Dispatcher.BeginInvoke(DispatcherPriority.Background, () => _programmaticScroll = false);
+            }
+            else if (scrollToPage.HasValue && _layoutMode == PageLayoutMode.Continuous)
             {
                 ScrollToPageWidget(scrollToPage.Value);
             }
@@ -2106,7 +2690,7 @@ public partial class MainWindow : Window
             }
             finally
             {
-                pool.Return(workerDoc);
+                pool.Return();
             }
         }, token).ConfigureAwait(false);
     }
@@ -2121,8 +2705,8 @@ public partial class MainWindow : Window
 
         double vOffset = ViewportScroll.VerticalOffset;
         double vHeight = ViewportScroll.ViewportHeight;
-        double viewTop = vOffset - 700;
-        double viewBottom = vOffset + vHeight + 700;
+        double viewTop = vOffset - ViewportPreloadMargin;
+        double viewBottom = vOffset + vHeight + ViewportPreloadMargin;
         double evictTop = vOffset - OffscreenPageEvictMargin;
         double evictBottom = vOffset + vHeight + OffscreenPageEvictMargin;
         double viewMid = vOffset + vHeight * 0.5;
@@ -2221,8 +2805,9 @@ public partial class MainWindow : Window
     private async Task PrefetchAdjacentPagesAsync(CancellationToken token, double dpiScale)
     {
         if (_pdfDoc == null || _renderPool == null || _pageCount <= 1) return;
+        if (Volatile.Read(ref _cachedPageBytes) > (MaxCachedPageBytes * 3) / 4) return;
 
-        int[] prefetchBuf = new int[4];
+        int[] prefetchBuf = new int[2];
         int prefetchCount = 0;
 
         void AddUnique(int pageNum)
@@ -2237,7 +2822,6 @@ public partial class MainWindow : Window
         if (_layoutMode == PageLayoutMode.Continuous)
         {
             AddUnique(_currentPage + 1);
-            AddUnique(_currentPage - 1);
         }
         else
         {
@@ -2245,11 +2829,6 @@ public partial class MainWindow : Window
             AddUnique(next);
             if (_layoutMode is PageLayoutMode.Facing or PageLayoutMode.Book)
                 AddUnique(next + 1);
-
-            int prev = GetPrevPageForLayout();
-            AddUnique(prev);
-            if (_layoutMode is PageLayoutMode.Facing or PageLayoutMode.Book)
-                AddUnique(prev + 1);
         }
 
         if (prefetchCount == 0) return;
@@ -2576,6 +3155,7 @@ public partial class MainWindow : Window
         ThemeIconPath.Data = dark ? SunIconGeometry : MoonIconGeometry;
 
         NativeWinApi.SetWindowDarkTitleBar(_hwnd, dark);
+        RebuildTabStrip();
         UpdateActiveHighlights(forceFullRefresh: true);
         SyncToolbarState();
     }
@@ -2588,10 +3168,11 @@ public partial class MainWindow : Window
         {
             Title = "Open PDF Document",
             Filter = "PDF Documents (*.pdf)|*.pdf|All Files (*.*)|*.*",
+            Multiselect = true,
         };
-        if (dlg.ShowDialog(this) == true)
+        if (dlg.ShowDialog(this) == true && dlg.FileNames.Length > 0)
         {
-            await OpenPdfAsync(dlg.FileName);
+            await OpenFilesAsync(dlg.FileNames);
         }
     }
 
@@ -2658,6 +3239,8 @@ public partial class MainWindow : Window
             }
         }
         _zoom = next;
+        _defaultFitMode = _fitMode;
+        _defaultZoom = _zoom;
         SavePreferences();
         RebuildViewportPages(_currentPage);
     }
@@ -2675,6 +3258,8 @@ public partial class MainWindow : Window
             }
         }
         _zoom = prev;
+        _defaultFitMode = _fitMode;
+        _defaultZoom = _zoom;
         SavePreferences();
         RebuildViewportPages(_currentPage);
     }
@@ -2683,6 +3268,8 @@ public partial class MainWindow : Window
     {
         _fitMode = FitMode.FitWidth;
         _zoom = ComputeAutoZoom();
+        _defaultFitMode = _fitMode;
+        _defaultZoom = _zoom;
         SavePreferences();
         RebuildViewportPages(_currentPage);
     }
@@ -2691,6 +3278,8 @@ public partial class MainWindow : Window
     {
         _fitMode = FitMode.FitPage;
         _zoom = ComputeAutoZoom();
+        _defaultFitMode = _fitMode;
+        _defaultZoom = _zoom;
         SavePreferences();
         RebuildViewportPages(_currentPage);
     }
@@ -2721,6 +3310,8 @@ public partial class MainWindow : Window
             {
                 _fitMode = FitMode.Custom;
                 _zoom = preset;
+                _defaultFitMode = _fitMode;
+                _defaultZoom = _zoom;
                 SavePreferences();
                 RebuildViewportPages(_currentPage);
             };
@@ -2759,6 +3350,7 @@ public partial class MainWindow : Window
             item.Click += (_, _) =>
             {
                 _layoutMode = captured;
+                _defaultLayoutMode = captured;
                 if (_fitMode != FitMode.Custom) _zoom = ComputeAutoZoom();
                 SavePreferences();
                 RebuildViewportPages(_currentPage);
@@ -2774,6 +3366,7 @@ public partial class MainWindow : Window
     private void SearchInput_TextChanged(object sender, TextChangedEventArgs e)
     {
         SearchPlaceholder.Visibility = string.IsNullOrEmpty(SearchInput.Text) ? Visibility.Visible : Visibility.Collapsed;
+        if (_suppressSearchTimer) return;
         _searchTimer.Stop();
         _searchTimer.Start();
     }
@@ -2888,6 +3481,8 @@ public partial class MainWindow : Window
             e.Handled = true;
             _fitMode = FitMode.Custom;
             _zoom = Math.Clamp(Math.Round(_zoom + (e.Delta > 0 ? 0.12 : -0.12), 3), MinZoom, MaxZoom);
+            _defaultFitMode = _fitMode;
+            _defaultZoom = _zoom;
             SavePreferences();
             RebuildViewportPages(_currentPage);
             return;
@@ -3052,28 +3647,29 @@ public partial class MainWindow : Window
         }
     }
 
-    private static string? FindFirstPdfPath(DragEventArgs e)
+    private static List<string> FindPdfPaths(DragEventArgs e)
     {
-        if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return null;
-        if (e.Data.GetData(DataFormats.FileDrop) is not string[] files) return null;
+        var result = new List<string>();
+        if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return result;
+        if (e.Data.GetData(DataFormats.FileDrop) is not string[] files) return result;
         for (int i = 0; i < files.Length; i++)
         {
             if (files[i].EndsWith(".pdf", StringComparison.OrdinalIgnoreCase))
-                return files[i];
+                result.Add(files[i]);
         }
-        return null;
+        return result;
     }
 
     private void Window_DragOver(object sender, DragEventArgs e)
     {
-        e.Effects = FindFirstPdfPath(e) != null ? DragDropEffects.Copy : DragDropEffects.None;
+        e.Effects = FindPdfPaths(e).Count > 0 ? DragDropEffects.Copy : DragDropEffects.None;
         e.Handled = true;
     }
 
     private async void Window_Drop(object sender, DragEventArgs e)
     {
-        string? pdf = FindFirstPdfPath(e);
-        if (pdf != null) await OpenPdfAsync(pdf);
+        List<string> pdfs = FindPdfPaths(e);
+        if (pdfs.Count > 0) await OpenFilesAsync(pdfs);
     }
 
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
@@ -3082,7 +3678,9 @@ public partial class MainWindow : Window
         bool shift = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
 
         if (ctrl && e.Key == Key.F) { e.Handled = true; SearchInput.Focus(); SearchInput.SelectAll(); return; }
-        if (ctrl && e.Key == Key.O) { e.Handled = true; BtnOpen_Click(this, new RoutedEventArgs()); return; }
+        if (ctrl && (e.Key == Key.O || e.Key == Key.T)) { e.Handled = true; BtnOpen_Click(this, new RoutedEventArgs()); return; }
+        if (ctrl && e.Key == Key.W) { e.Handled = true; if (_activeTab != null) CloseTab(_activeTab); return; }
+        if (ctrl && e.Key == Key.Tab) { e.Handled = true; CycleTab(shift ? -1 : 1); return; }
         if (ctrl && e.Key == Key.P) { e.Handled = true; BtnPrint_Click(this, new RoutedEventArgs()); return; }
         if (ctrl && e.Key == Key.B) { e.Handled = true; BtnSidebar_Click(this, new RoutedEventArgs()); return; }
         if (ctrl && e.Key == Key.G) { e.Handled = true; PageInput.Focus(); PageInput.SelectAll(); return; }

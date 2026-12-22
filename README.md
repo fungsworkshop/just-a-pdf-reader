@@ -18,8 +18,13 @@ Built natively for Windows on WPF and Windows' built-in `Windows.Data.Pdf` Direc
 
 - **Instant Startup & Low CPU / RAM Footprint**
   - Opens in **~0.25 seconds** using native `Windows.Data.Pdf` DirectWrite rendering with full **Simplified & Traditional Chinese (CJK)** support out of the box.
-  - Direct **WinAPI** integration (`advapi32`, `kernel32`, `user32`, `dwmapi`) for Registry preferences, per-monitor DPI, clipboard text copy, native dark title bar, EcoQoS efficiency mode when minimized, and automatic working-set trimming.
-  - Byte-budgeted (64 MB) LRU page cache with automatic off-screen page & thumbnail bitmap eviction, lightweight `DrawingContext` overlays, O(log N) scroll tracking, and low-RAM Workstation GC.
+  - Direct **WinAPI** integration (`advapi32`, `kernel32`, `user32`, `dwmapi`) for Registry preferences, per-monitor DPI, clipboard text copy, native dark title bar, single-instance IPC (`WM_COPYDATA`), EcoQoS efficiency mode when minimized, and automatic working-set trimming.
+  - Tightly bounded (24 MB / 6-page) LRU page cache with a single PDF engine instance per active tab, aggressive off-screen page & thumbnail bitmap eviction, idle working-set trimming, lightweight `DrawingContext` overlays, O(log N) scroll tracking, and low-RAM Workstation GC.
+
+- **Multi-Tab Reading (Memory-Safe)**
+  - Open multiple PDFs in tabs via **Open** (`Ctrl+O` / `Ctrl+T`), multi-file drag-and-drop, or double-clicking files in Explorer (single-instance IPC routes new files into tabs in the existing window instead of spawning duplicate processes).
+  - Inactive tabs automatically release their rendered bitmaps, thumbnails, `PdfDocument` handles, and lazy text indexes — keeping only tiny metadata (scroll offset, zoom, rotation, layout, highlights, search query) and reloading seamlessly on switch.
+  - Middle-click or `×` to close a tab, right-click for **Close Tab**, **Close Other Tabs**, or **Close All Tabs**, and duplicate-open detection switches directly to the existing tab.
 
 - **Lazy On-Demand Text Search, Selection & Highlighting**
   - Text extraction (`PdfPig`) is completely lazy-loaded only when you interact with page text or press **Find** (`Ctrl+F`) — keeping pure reading overhead at zero.
@@ -41,7 +46,9 @@ Built natively for Windows on WPF and Windows' built-in `Windows.Data.Pdf` Direc
 
 | Shortcut | Action |
 |---|---|
-| `Ctrl+O` | Open PDF |
+| `Ctrl+O` / `Ctrl+T` | Open PDF(s) in New Tab |
+| `Ctrl+W` | Close Active Tab |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / Previous Tab |
 | `Ctrl+F` | Focus Find bar (`Enter` / `Shift+Enter` for Next/Prev, `Esc` to clear) |
 | `Ctrl+P` | Print PDF |
 | `Ctrl+B` | Toggle Thumbnail Sidebar |
