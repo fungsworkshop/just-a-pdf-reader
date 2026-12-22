@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Text;
@@ -220,6 +221,7 @@ public partial class MainWindow : Window
     private int _lastDragFocusGlyph = -1;
     private Point _dragStart;
     private Point _dragCurrent;
+    private string? _pendingLinkUrl;
 
     private readonly Dictionary<int, PageSlot> _pageSlots = new();
     private readonly List<PageSlot> _orderedSlots = new();
@@ -310,6 +312,7 @@ public partial class MainWindow : Window
         public string? RenderedKey { get; set; }
         public string? RenderingKey { get; set; }
         public bool LastHoverOverText { get; set; }
+        public string? LastHoveredLink { get; set; }
     }
 
     private sealed class ThumbSlot
@@ -1968,6 +1971,45 @@ public partial class MainWindow : Window
         RedrawAllPageOverlays();
     }
 
+    private string? FindLinkAt(int pageNum, float ux, float uy)
+    {
+        if (!_textIndex.TryGetValue(pageNum, out var index) || index.Links.Length == 0)
+            return null;
+
+        PageLink[] links = index.Links;
+        for (int i = 0; i < links.Length; i++)
+        {
+            NormRectF[] rects = links[i].Rects;
+            for (int j = 0; j < rects.Length; j++)
+            {
+                NormRectF r = rects[j];
+                if (ux >= r.X && ux <= r.X + r.W && uy >= r.Y && uy <= r.Y + r.H)
+                    return links[i].Url;
+            }
+        }
+        return null;
+    }
+
+    private void OpenExternalUrl(string rawUrl)
+    {
+        if (!PdfTextExtractor.TryValidateExternalUri(rawUrl, out Uri? uri) || uri == null)
+            return;
+
+        try
+        {
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = uri.AbsoluteUri,
+                UseShellExecute = true,
+            });
+            ShowToast($"Opened link: {uri.Host}");
+        }
+        catch (Exception ex)
+        {
+            ShowWarning($"Could not open link:\n{ex.Message}");
+        }
+    }
+
     private void Overlay_MouseLeftButtonDown(int pageNum, PageOverlayVisual overlay, MouseButtonEventArgs e)
     {
         Keyboard.ClearFocus();
@@ -1979,6 +2021,7 @@ public partial class MainWindow : Window
 
         if (e.ClickCount == 2 || e.ClickCount == 3)
         {
+            _pendingLinkUrl = null;
             int hit = FindNearestGlyphIndex(pageNum, ux, uy, requireNearText: true);
             if (hit >= 0)
             {
@@ -1989,6 +2032,7 @@ public partial class MainWindow : Window
         }
 
         bool altHeld = (Keyboard.Modifiers & ModifierKeys.Alt) != 0;
+        _pendingLinkUrl = !altHeld && e.ClickCount == 1 ? FindLinkAt(pageNum, ux, uy) : null;
         _isDragging = true;
         _isBoxSelecting = altHeld;
         _dragPageNumber = pageNum;
@@ -2020,11 +2064,24 @@ public partial class MainWindow : Window
             }
 
             var (ux, uy) = DisplayPointToUnrotatedNorm(pt, overlay);
-            bool overText = FindNearestGlyphIndex(pageNum, ux, uy, requireNearText: true) >= 0;
-            if (_pageSlots.TryGetValue(pageNum, out var hoverSlot) && hoverSlot.LastHoverOverText != overText)
+            string? hoveredLink = (Keyboard.Modifiers & ModifierKeys.Alt) == 0 ? FindLinkAt(pageNum, ux, uy) : null;
+            bool overText = hoveredLink == null && FindNearestGlyphIndex(pageNum, ux, uy, requireNearText: true) >= 0;
+
+            if (_pageSlots.TryGetValue(pageNum, out var hoverSlot) &&
+                (hoverSlot.LastHoveredLink != hoveredLink || hoverSlot.LastHoverOverText != overText))
             {
+                hoverSlot.LastHoveredLink = hoveredLink;
                 hoverSlot.LastHoverOverText = overText;
-                overlay.Cursor = overText ? Cursors.IBeam : Cursors.Arrow;
+                if (hoveredLink != null)
+                {
+                    overlay.Cursor = Cursors.Hand;
+                    overlay.ToolTip = hoveredLink;
+                }
+                else
+                {
+                    overlay.ToolTip = null;
+                    overlay.Cursor = overText ? Cursors.IBeam : Cursors.Arrow;
+                }
             }
             return;
         }
@@ -2043,6 +2100,7 @@ public partial class MainWindow : Window
 
         if (_selAnchorGlyph >= 0 && (_dragCurrent - _dragStart).Length >= 3.0)
         {
+            _pendingLinkUrl = null;
             var (ux, uy) = DisplayPointToUnrotatedNorm(_dragCurrent, overlay);
             int focusIdx = FindNearestGlyphIndex(pageNum, ux, uy, requireNearText: false);
             if (focusIdx >= 0 && focusIdx != _lastDragFocusGlyph)
@@ -2058,6 +2116,8 @@ public partial class MainWindow : Window
     {
         if (!_isDragging || _dragPageNumber != pageNum) return;
         _isDragging = false;
+        string? clickedLink = _pendingLinkUrl;
+        _pendingLinkUrl = null;
         if (overlay.IsMouseCaptured) overlay.ReleaseMouseCapture();
 
         double left = Math.Min(_dragStart.X, _dragCurrent.X);
@@ -2087,6 +2147,12 @@ public partial class MainWindow : Window
         if ((_dragCurrent - _dragStart).Length < 3.0)
         {
             ClearSelection();
+            RedrawAllPageOverlays();
+            if (!string.IsNullOrEmpty(clickedLink))
+            {
+                OpenExternalUrl(clickedLink);
+            }
+            return;
         }
         RedrawAllPageOverlays();
     }
@@ -2200,6 +2266,35 @@ public partial class MainWindow : Window
         bool hasSelectionOnPage = _selectedPage == pageNum && _selectedRects.Count > 0;
 
         var menu = new ContextMenu();
+
+        var (ux, uy) = DisplayPointToUnrotatedNorm(pt, overlay);
+        string? linkUrl = FindLinkAt(pageNum, ux, uy);
+        if (linkUrl != null)
+        {
+            string capturedUrl = linkUrl;
+            var openLinkItem = new MenuItem { Header = "Open Link in Browser" };
+            openLinkItem.Click += (_, _) => OpenExternalUrl(capturedUrl);
+            menu.Items.Add(openLinkItem);
+
+            var copyLinkItem = new MenuItem { Header = "Copy Link Address" };
+            copyLinkItem.Click += (_, _) =>
+            {
+                try
+                {
+                    if (!NativeWinApi.TrySetClipboardText(_hwnd, capturedUrl))
+                    {
+                        Clipboard.SetText(capturedUrl);
+                    }
+                    ShowToast("Copied link address to clipboard");
+                }
+                catch (Exception ex)
+                {
+                    ShowWarning($"Could not copy link:\n{ex.Message}");
+                }
+            };
+            menu.Items.Add(copyLinkItem);
+            menu.Items.Add(new Separator());
+        }
 
         var copyItem = new MenuItem { Header = "Copy (Ctrl+C)", IsEnabled = hasSelectedText };
         copyItem.Click += (_, _) => CopySelectedText();
@@ -2466,7 +2561,7 @@ public partial class MainWindow : Window
                 int found = idx.FullText.IndexOf(query, pos, StringComparison.OrdinalIgnoreCase);
                 if (found < 0) break;
 
-                NormRectF[] matchRects = ComputeRectsForCharRange(idx, found, query.Length);
+                NormRectF[] matchRects = PageTextIndex.ComputeRectsForCharRange(idx.Glyphs, idx.CharToGlyph, found, query.Length);
                 if (matchRects.Length > 0)
                 {
                     _searchMatches.Add(new SearchMatch { PageNumber = p, Rects = matchRects });
@@ -2491,65 +2586,6 @@ public partial class MainWindow : Window
             BtnFindNext.IsEnabled = false;
             RedrawAllPageOverlays();
         }
-    }
-
-    private static NormRectF[] ComputeRectsForCharRange(PageTextIndex idx, int start, int length)
-    {
-        var charToGlyph = idx.CharToGlyph;
-        var glyphs = idx.Glyphs;
-        int end = Math.Min(charToGlyph.Length, start + length);
-
-        var rects = new List<NormRectF>(2);
-        int lastGlyphIdx = -1;
-        bool hasLine = false;
-        float minX = 0, minY = 0, maxX = 0, maxY = 0;
-        float prevMidY = 0, prevH = 0;
-
-        for (int i = start; i < end; i++)
-        {
-            int gIdx = charToGlyph[i];
-            if (gIdx < 0 || gIdx == lastGlyphIdx || gIdx >= glyphs.Length) continue;
-            lastGlyphIdx = gIdx;
-
-            ref readonly GlyphEntry g = ref glyphs[gIdx];
-            float currMidY = g.Y + g.H * 0.5f;
-
-            if (!hasLine)
-            {
-                hasLine = true;
-                minX = g.X;
-                minY = g.Y;
-                maxX = g.X + g.W;
-                maxY = g.Y + g.H;
-            }
-            else if (MathF.Abs(currMidY - prevMidY) > MathF.Max(prevH, g.H) * 0.7f)
-            {
-                rects.Add(new NormRectF(minX, minY, MathF.Max(0.008f, maxX - minX), MathF.Max(0.012f, maxY - minY)));
-                minX = g.X;
-                minY = g.Y;
-                maxX = g.X + g.W;
-                maxY = g.Y + g.H;
-            }
-            else
-            {
-                if (g.X < minX) minX = g.X;
-                if (g.Y < minY) minY = g.Y;
-                float gx2 = g.X + g.W;
-                float gy2 = g.Y + g.H;
-                if (gx2 > maxX) maxX = gx2;
-                if (gy2 > maxY) maxY = gy2;
-            }
-
-            prevMidY = currMidY;
-            prevH = g.H;
-        }
-
-        if (hasLine)
-        {
-            rects.Add(new NormRectF(minX, minY, MathF.Max(0.008f, maxX - minX), MathF.Max(0.012f, maxY - minY)));
-        }
-
-        return rects.Count == 0 ? Array.Empty<NormRectF>() : rects.ToArray();
     }
 
     private void NavigateToSearchMatch(int index)

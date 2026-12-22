@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.RegularExpressions;
 using Pig = UglyToad.PdfPig;
 
 namespace JustAPDFReader;
@@ -12,17 +13,76 @@ internal readonly record struct GlyphEntry(float X, float Y, float W, float H, i
 
 internal readonly record struct TextLineSpan(float MinY, float MaxY, int FirstGlyph, int GlyphCount);
 
+internal readonly record struct PageLink(string Url, NormRectF[] Rects);
+
 internal sealed class PageTextIndex
 {
     public required GlyphEntry[] Glyphs { get; init; }
     public required TextLineSpan[] Lines { get; init; }
     public required string FullText { get; init; }
     public required int[] CharToGlyph { get; init; }
+    public PageLink[] Links { get; init; } = [];
 
     public ReadOnlySpan<char> GetGlyphSpan(int glyphIndex)
     {
         ref readonly GlyphEntry g = ref Glyphs[glyphIndex];
         return FullText.AsSpan(g.CharStart, g.CharLen);
+    }
+
+    public static NormRectF[] ComputeRectsForCharRange(GlyphEntry[] glyphs, int[] charToGlyph, int start, int length)
+    {
+        int end = Math.Min(charToGlyph.Length, start + length);
+        var rects = new List<NormRectF>(2);
+        int lastGlyphIdx = -1;
+        bool hasLine = false;
+        float minX = 0, minY = 0, maxX = 0, maxY = 0;
+        float prevMidY = 0, prevH = 0;
+
+        for (int i = start; i < end; i++)
+        {
+            int gIdx = charToGlyph[i];
+            if (gIdx < 0 || gIdx == lastGlyphIdx || gIdx >= glyphs.Length) continue;
+            lastGlyphIdx = gIdx;
+
+            ref readonly GlyphEntry g = ref glyphs[gIdx];
+            float currMidY = g.Y + g.H * 0.5f;
+
+            if (!hasLine)
+            {
+                hasLine = true;
+                minX = g.X;
+                minY = g.Y;
+                maxX = g.X + g.W;
+                maxY = g.Y + g.H;
+            }
+            else if (MathF.Abs(currMidY - prevMidY) > MathF.Max(prevH, g.H) * 0.7f)
+            {
+                rects.Add(new NormRectF(minX, minY, MathF.Max(0.008f, maxX - minX), MathF.Max(0.012f, maxY - minY)));
+                minX = g.X;
+                minY = g.Y;
+                maxX = g.X + g.W;
+                maxY = g.Y + g.H;
+            }
+            else
+            {
+                if (g.X < minX) minX = g.X;
+                if (g.Y < minY) minY = g.Y;
+                float gx2 = g.X + g.W;
+                float gy2 = g.Y + g.H;
+                if (gx2 > maxX) maxX = gx2;
+                if (gy2 > maxY) maxY = gy2;
+            }
+
+            prevMidY = currMidY;
+            prevH = g.H;
+        }
+
+        if (hasLine)
+        {
+            rects.Add(new NormRectF(minX, minY, MathF.Max(0.008f, maxX - minX), MathF.Max(0.012f, maxY - minY)));
+        }
+
+        return rects.Count == 0 ? [] : rects.ToArray();
     }
 
     public static NormRectF RotateRectForward(NormRectF r, int rotationDeg)
@@ -50,10 +110,10 @@ internal sealed class PageTextIndex
 }
 
 /// <summary>
-/// Isolated PdfPig text extractor. Kept in a separate class so the .NET runtime never loads
+/// Isolated PdfPig text &amp; link extractor. Kept in a separate class so the .NET runtime never loads
 /// UglyToad.PdfPig.dll during normal PDF viewing unless the user hovers/selects text or uses Find.
 /// </summary>
-internal static class PdfTextExtractor
+internal static partial class PdfTextExtractor
 {
     private readonly struct RawGlyph(string text, float x, float y, float w, float h)
     {
@@ -223,6 +283,7 @@ internal static class PdfTextExtractor
                 Lines = [],
                 FullText = string.Empty,
                 CharToGlyph = [],
+                Links = ExtractLinks(page, pageW, pageH, string.Empty, [], []),
             };
         }
 
@@ -250,6 +311,7 @@ internal static class PdfTextExtractor
                 Lines = [],
                 FullText = string.Empty,
                 CharToGlyph = [],
+                Links = ExtractLinks(page, pageW, pageH, string.Empty, [], []),
             };
         }
 
@@ -361,12 +423,213 @@ internal static class PdfTextExtractor
             lines[lineIdx] = new TextLineSpan(bucket.MinY, bucket.MaxY, firstGlyph, glyphWriteIdx - firstGlyph);
         }
 
+        string fullText = sb.ToString();
+        int[] charToGlyph = charToGlyphList.ToArray();
+
         return new PageTextIndex
         {
             Glyphs = glyphs,
             Lines = lines,
-            FullText = sb.ToString(),
-            CharToGlyph = charToGlyphList.ToArray(),
+            FullText = fullText,
+            CharToGlyph = charToGlyph,
+            Links = ExtractLinks(page, pageW, pageH, fullText, charToGlyph, glyphs),
         };
+    }
+
+    [GeneratedRegex(@"(?:https?://[^\s<>""{}|\\^`\x00-\x1F]+|\bwww\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?:/[^\s<>""{}|\\^`\x00-\x1F]*)?)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex PlainTextUrlRegex();
+
+    public static bool TryValidateExternalUri(string? raw, out Uri? uri)
+    {
+        uri = null;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+
+        string trimmed = raw.Trim();
+        for (int i = 0; i < trimmed.Length; i++)
+        {
+            if (char.IsControl(trimmed[i])) return false;
+        }
+
+        string candidate = trimmed.StartsWith("www.", StringComparison.OrdinalIgnoreCase)
+            ? $"https://{trimmed}"
+            : trimmed;
+
+        if (!Uri.TryCreate(candidate, UriKind.Absolute, out Uri? parsed))
+            return false;
+
+        if (parsed.Scheme != Uri.UriSchemeHttp &&
+            parsed.Scheme != Uri.UriSchemeHttps &&
+            parsed.Scheme != Uri.UriSchemeMailto)
+        {
+            return false;
+        }
+
+        uri = parsed;
+        return true;
+    }
+
+    private static string TrimTrailingUrlPunctuation(string raw)
+    {
+        int end = raw.Length;
+        while (end > 0)
+        {
+            char c = raw[end - 1];
+            if (c is '.' or ',' or ';' or ':' or '!' or '?' or '\'' or '"')
+            {
+                end--;
+                continue;
+            }
+            if (c is ')' or ']' or '}')
+            {
+                char open = c switch { ')' => '(', ']' => '[', _ => '{' };
+                int opens = 0, closes = 0;
+                for (int i = 0; i < end; i++)
+                {
+                    if (raw[i] == open) opens++;
+                    else if (raw[i] == c) closes++;
+                }
+                if (closes > opens)
+                {
+                    end--;
+                    continue;
+                }
+            }
+            break;
+        }
+        return end == raw.Length ? raw : raw[..end];
+    }
+
+    private static bool TryNormalizePdfBounds(double left, double bottom, double right, double top, double pageW, double pageH, out NormRectF rect)
+    {
+        double minX = Math.Min(left, right);
+        double maxX = Math.Max(left, right);
+        double minY = Math.Min(bottom, top);
+        double maxY = Math.Max(bottom, top);
+
+        float rx = (float)Math.Clamp(minX / pageW, 0.0, 1.0);
+        float ry = (float)Math.Clamp((pageH - maxY) / pageH, 0.0, 1.0);
+        float rw = (float)Math.Clamp((maxX - minX) / pageW, 0.0, 1.0 - rx);
+        float rh = (float)Math.Clamp((maxY - minY) / pageH, 0.0, 1.0 - ry);
+
+        if (rw <= 0.001f || rh <= 0.001f)
+        {
+            rect = default;
+            return false;
+        }
+
+        rect = new NormRectF(rx, ry, rw, rh);
+        return true;
+    }
+
+    private static PageLink[] ExtractLinks(
+        Pig.Content.Page page,
+        double pageW,
+        double pageH,
+        string fullText,
+        int[] charToGlyph,
+        GlyphEntry[] glyphs)
+    {
+        List<PageLink>? links = null;
+
+        // 1. Embedded PDF link annotations (/Subtype /Link with /A /S /URI)
+        try
+        {
+            foreach (var ann in page.GetAnnotations())
+            {
+                if (ann.Type != Pig.Annotations.AnnotationType.Link) continue;
+                if (ann.Action is not Pig.Actions.UriAction uriAction) continue;
+                if (!TryValidateExternalUri(uriAction.Uri, out Uri? validUri) || validUri == null) continue;
+
+                NormRectF[] rects;
+                if (ann.QuadPoints is { Count: > 0 } quads)
+                {
+                    var qRects = new List<NormRectF>(quads.Count);
+                    for (int i = 0; i < quads.Count; i++)
+                    {
+                        var pts = quads[i].Points;
+                        if (pts == null || pts.Length == 0) continue;
+                        double minX = double.MaxValue, maxX = double.MinValue;
+                        double minY = double.MaxValue, maxY = double.MinValue;
+                        for (int j = 0; j < pts.Length; j++)
+                        {
+                            double px = pts[j].X;
+                            double py = pts[j].Y;
+                            if (px < minX) minX = px;
+                            if (px > maxX) maxX = px;
+                            if (py < minY) minY = py;
+                            if (py > maxY) maxY = py;
+                        }
+                        if (TryNormalizePdfBounds(minX, minY, maxX, maxY, pageW, pageH, out NormRectF qr))
+                        {
+                            qRects.Add(qr);
+                        }
+                    }
+                    rects = qRects.Count > 0 ? qRects.ToArray() : [];
+                }
+                else
+                {
+                    var b = GetAxisAlignedBounds(ann.Rectangle);
+                    rects = TryNormalizePdfBounds(b.Left, b.Bottom, b.Right, b.Top, pageW, pageH, out NormRectF nr)
+                        ? [nr]
+                        : [];
+                }
+
+                if (rects.Length > 0)
+                {
+                    links ??= new List<PageLink>(8);
+                    links.Add(new PageLink(validUri.AbsoluteUri, rects));
+                }
+            }
+        }
+        catch
+        {
+            // Ignore malformed annotations so text extraction still succeeds
+        }
+
+        // 2. Plain-text URLs (http://, https://, www.) not already covered by an annotation link
+        if (!string.IsNullOrEmpty(fullText) && glyphs.Length > 0)
+        {
+            int annotCount = links?.Count ?? 0;
+            MatchCollection matches = PlainTextUrlRegex().Matches(fullText);
+            for (int i = 0; i < matches.Count; i++)
+            {
+                Match m = matches[i];
+                string trimmed = TrimTrailingUrlPunctuation(m.Value);
+                if (trimmed.Length < 4) continue;
+                if (!TryValidateExternalUri(trimmed, out Uri? validUri) || validUri == null) continue;
+
+                NormRectF[] rects = PageTextIndex.ComputeRectsForCharRange(glyphs, charToGlyph, m.Index, trimmed.Length);
+                if (rects.Length == 0) continue;
+
+                bool coveredByAnnotation = false;
+                if (annotCount > 0 && links != null)
+                {
+                    float cx = rects[0].X + rects[0].W * 0.5f;
+                    float cy = rects[0].Y + rects[0].H * 0.5f;
+                    for (int a = 0; a < annotCount; a++)
+                    {
+                        NormRectF[] aRects = links[a].Rects;
+                        for (int r = 0; r < aRects.Length; r++)
+                        {
+                            NormRectF ar = aRects[r];
+                            if (cx >= ar.X && cx <= ar.X + ar.W && cy >= ar.Y && cy <= ar.Y + ar.H)
+                            {
+                                coveredByAnnotation = true;
+                                break;
+                            }
+                        }
+                        if (coveredByAnnotation) break;
+                    }
+                }
+
+                if (!coveredByAnnotation)
+                {
+                    links ??= new List<PageLink>(4);
+                    links.Add(new PageLink(validUri.AbsoluteUri, rects));
+                }
+            }
+        }
+
+        return links == null || links.Count == 0 ? [] : links.ToArray();
     }
 }

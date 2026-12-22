@@ -29,6 +29,7 @@ Built natively for Windows on WPF and Windows' built-in `Windows.Data.Pdf` Direc
 - **Lazy On-Demand Text Search, Selection & Highlighting**
   - Text extraction (`PdfPig`) is completely lazy-loaded only when you interact with page text or press **Find** (`Ctrl+F`) — keeping pure reading overhead at zero.
   - Per-page on-demand text indexing with compact structs powers instant I-beam cursor text & table selection (double-click word, triple-click line, `Alt`+drag table column) with `Ctrl+C` copy.
+  - Clickable **PDF link annotations** and **plain-text URLs** (`http://`, `https://`, `www.`, `mailto:`): hover for hand cursor + URL preview tooltip, click to open in your default browser, or right-click to **Open Link in Browser** / **Copy Link Address** (dragging still selects text normally).
   - Right-click page menu: **Copy**, **Highlight Selection**, **Remove / Clear Highlights**, **Copy Whole Page Screenshot**, **Save Whole Page Screenshot (PNG)**, and **Save Whole File Screenshots** (exports every page as separate PNGs to a folder).
 
 - **Flexible Reading & Page Layouts**
